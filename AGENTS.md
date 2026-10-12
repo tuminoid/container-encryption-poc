@@ -1,0 +1,35 @@
+# AGENTS.md
+
+Guidance for AI agents working in this repository. See README.md for what the
+POC does and what it found.
+
+## Rules
+
+1. Public repository. Only upstream FOSS components and generic example
+   identities (`example.com`). No vendor, product or internal names.
+1. Run everything through Make: `make test`, `make -C <dir> test`,
+   `make lint`. Never run the underlying tools directly to produce state that
+   a target owns.
+1. Every target is idempotent. Check state first, act only when needed, and
+   keep encrypted images and signatures stable across runs: encryption is not
+   deterministic, so re-encrypting would invalidate signatures.
+1. Every encrypt step is followed by `scripts/assert-encrypted.sh`.
+1. Missing tools fail `check-tools` with the generic install command
+   (`go install ...@<version>`, `sudo apt install ...`, or the upstream docs
+   URL). Never install tools from a target.
+1. Pin versions: images by digest, downloads by checksum, sources by tag.
+1. A finding is asserted by a test and printed with a `FINDING:` line, so an
+   upstream behaviour change fails the build.
+1. `make lint` passes: shellcheck on scripts, markdownlint-cli2 on Markdown.
+   Plain ASCII, no emojis, Mermaid instead of ASCII art.
+
+## State
+
+| Path | Content |
+| -- | -- |
+| `keys/` | Generated key material, git-ignored |
+| `build/` | ctd-decoder, imgcrypt checkout, node files, manifests, git-ignored |
+| container `encryption-poc-registry` | Shared registry on `127.0.0.1:5010` |
+| kind cluster `encryption-poc` | Control plane plus six workers |
+
+`make clean` removes all of it.

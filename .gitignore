@@ -1,0 +1,4 @@
+# generated key material, never committed
+keys/
+# build artifacts: ctd-decoder, imgcrypt checkout, node config, archives
+build/

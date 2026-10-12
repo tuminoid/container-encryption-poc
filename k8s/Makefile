@@ -1,0 +1,202 @@
+# kind cluster whose nodes decrypt encrypted images at pull, with stock
+# containerd stream processors and ctd-decoder from imgcrypt.
+#
+# Workers, selected by the poc-key node label:
+#   right     holds the decryption key
+#   wrong     holds an unrelated key
+#   none      holds no key
+#   transfer  holds the key, but pulls through the containerd Transfer Service
+#   dedup     holds no key, but already has the plaintext image
+#   local     holds the key, explicit use_local_image_pull in a version 3+
+#             configuration: the setting a production node needs
+#
+# Keys reach nodes as plain files in /etc/containerd/ocicrypt/keys, the
+# runtime default. Here they are bind mounts; on real platforms the node
+# configuration mechanism (MachineConfig, KubeadmConfig files, Ignition) writes
+# the same file.
+
+include ../common.mk
+
+CLUSTER := encryption-poc
+# kind v0.32.0 default node image: Kubernetes v1.36.1, containerd v2.3.1
+NODE_IMAGE := kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5
+IMGCRYPT_VERSION := v2.0.3
+CTD_DECODER := $(BUILD)/ctd-decoder
+NODES := $(BUILD)/nodes
+EXPECT := ./expect-pod.sh
+KUBECTL := kubectl --context kind-$(CLUSTER)
+NOKEY_ERR := 'missing private key|none of the private keys could be used|wrong diff id "sha256:e3b0c442'
+
+# Images are referenced by digest, as admission and signatures require.
+digest = $(shell skopeo inspect --tls-verify=false --format '{{.Digest}}' $(call REF,$(1)))
+IMG = $(CLUSTER_REGISTRY)/$(REPO)@$(call digest,$(1))
+# Chain ID of the plaintext base layer: its diff ID.
+CHAIN = $(shell skopeo inspect --config --tls-verify=false $(call REF,plain) | jq -r '.rootfs.diff_ids[0]')
+# $(call clear,poc-key): drop POC images and their plaintext snapshots from a
+# node, so the next encrypted pull must decrypt.
+clear = ./clear-node.sh $(1) $(CLUSTER_REGISTRY) $(CHAIN)
+
+.PHONY: all check-tools setup images ctd-decoder node-files cluster \
+	transfer-node local-node test decrypt-tests cached-image plaintext-at-rest clean
+
+all:
+	@echo "targets: test setup decrypt-tests cached-image plaintext-at-rest clean"
+	@echo "         kyverno-tests kyverno-install kyverno-policy"
+
+check-tools: check-base
+	$(call require,go,https://go.dev/doc/install)
+	$(call require,git,sudo apt install git)
+	$(call require,kind,go install sigs.k8s.io/kind@v0.32.0)
+	$(call require,kubectl,https://kubernetes.io/docs/tasks/tools/)
+	@[ "$$(sysctl -n fs.inotify.max_user_instances)" -ge 512 ] || { \
+		echo "error: fs.inotify.max_user_instances too low for a multi-node kind cluster."; \
+		echo "  Fix: sudo sysctl fs.inotify.max_user_instances=1024"; \
+		echo "  See: https://kind.sigs.k8s.io/docs/user/known-issues/#pod-errors-due-to-too-many-open-files"; \
+		exit 1; }
+
+images:
+	$(MAKE) -C ../encrypt encrypt-jwe encrypt-pkcs7 encrypt-layers
+
+$(CTD_DECODER):
+	@mkdir -p $(BUILD)
+	@test -d $(BUILD)/imgcrypt || git clone -q --depth 1 -b $(IMGCRYPT_VERSION) \
+		https://github.com/containerd/imgcrypt $(BUILD)/imgcrypt 2>/dev/null
+	cd $(BUILD)/imgcrypt/cmd && CGO_ENABLED=0 go build -o $(CTD_DECODER) ./ctd-decoder/
+	@echo "OK: built ctd-decoder $(IMGCRYPT_VERSION)"
+
+ctd-decoder: $(CTD_DECODER)
+
+# Per-node key directories and registry host config. The pkcs7 recipient
+# needs the certificate next to the private key.
+node-files: keys
+	@mkdir -p $(NODES)/right $(NODES)/wrong $(NODES)/none
+	@install -m 600 $(KEYS)/enc.key $(NODES)/right/enc.key
+	@install -m 644 $(KEYS)/enc.crt $(NODES)/right/enc.crt
+	@install -m 600 $(KEYS)/wrong.key $(NODES)/wrong/wrong.key
+	@mkdir -p "$(BUILD)/certs.d/$(CLUSTER_REGISTRY)"
+	@{ echo '[host."http://$(CLUSTER_REGISTRY)"]'; echo '  capabilities = ["pull", "resolve"]'; } \
+		> "$(BUILD)/certs.d/$(CLUSTER_REGISTRY)/hosts.toml"
+
+$(BUILD)/kind.yaml: Makefile
+	@mkdir -p $(BUILD)
+	@{ \
+	echo 'kind: Cluster'; \
+	echo 'apiVersion: kind.x-k8s.io/v1alpha4'; \
+	echo 'containerdConfigPatches:'; \
+	echo '- |-'; \
+	echo '  [plugins."io.containerd.grpc.v1.cri".registry]'; \
+	echo '    config_path = "/etc/containerd/certs.d"'; \
+	echo 'nodes:'; \
+	echo '- role: control-plane'; \
+	for k in right wrong none transfer dedup local; do \
+		d=$$k; [ $$k = transfer ] || [ $$k = local ] && d=right; [ $$k = dedup ] && d=none; \
+		echo '- role: worker'; \
+		echo "  labels: {poc-key: $$k}"; \
+		echo '  extraMounts:'; \
+		echo "  - {hostPath: $(CTD_DECODER), containerPath: /usr/local/bin/ctd-decoder, readOnly: true}"; \
+		echo "  - {hostPath: $(NODES)/$$d, containerPath: /etc/containerd/ocicrypt/keys, readOnly: true}"; \
+		echo "  - {hostPath: $(BUILD)/certs.d, containerPath: /etc/containerd/certs.d, readOnly: true}"; \
+	done; \
+	} > $@
+
+cluster: check-tools registry ctd-decoder node-files $(BUILD)/kind.yaml
+	@kind get clusters 2>/dev/null | grep -qx $(CLUSTER) || \
+		kind create cluster --name $(CLUSTER) --image $(NODE_IMAGE) --config $(BUILD)/kind.yaml
+	@[ "$$(docker inspect -f '{{json .NetworkSettings.Networks.kind}}' $(REGISTRY_NAME))" != null ] || \
+		docker network connect kind $(REGISTRY_NAME)
+	@$(KUBECTL) wait --for=condition=Ready node --all --timeout=180s >/dev/null
+	@$(KUBECTL) config use-context kind-$(CLUSTER) >/dev/null
+
+# kind sets discard_unpacked_layers = true, which makes containerd fall back
+# from the Transfer Service to the local pull path. Undo that on one node to
+# exercise the Transfer Service, the containerd default since 2.1.
+transfer-node: cluster
+	@n=$$($(KUBECTL) get node -l poc-key=transfer -o jsonpath='{.items[0].metadata.name}'); \
+	docker exec $$n grep -q 'discard_unpacked_layers = false' /etc/containerd/config.toml || { \
+		docker exec $$n sed -i 's/discard_unpacked_layers = true/discard_unpacked_layers = false/' /etc/containerd/config.toml; \
+		docker exec $$n systemctl restart containerd; \
+		echo "OK: $$n pulls through the Transfer Service"; }
+
+# The configuration a production containerd node needs, independent of kind's
+# implicit fallback: migrate the kind version 2 file to the current format,
+# keep unpacked layers, and select the local pull path explicitly. In a
+# version 2 file use_local_image_pull is silently ignored.
+local-node: cluster
+	@n=$$($(KUBECTL) get node -l poc-key=local -o jsonpath='{.items[0].metadata.name}'); \
+	docker exec $$n grep -q 'use_local_image_pull = true' /etc/containerd/config.toml || { \
+		docker exec $$n sh -c 'containerd config migrate 2>/dev/null > /tmp/config.toml && \
+			sed -i -e "s/discard_unpacked_layers = true/discard_unpacked_layers = false/" \
+				-e "s/use_local_image_pull = false/use_local_image_pull = true/" /tmp/config.toml && \
+			cp /tmp/config.toml /etc/containerd/config.toml'; \
+		docker exec $$n systemctl restart containerd; \
+		echo "OK: $$n pulls locally by explicit configuration"; }; \
+	docker exec $$n containerd config dump 2>/dev/null | grep -q 'use_local_image_pull = true' && \
+	docker exec $$n containerd config dump 2>/dev/null | grep -q 'discard_unpacked_layers = false' || { \
+		echo "[FAIL] $$n: explicit local pull configuration not effective"; exit 1; }
+
+setup: images cluster transfer-node local-node
+
+test: setup decrypt-tests cached-image plaintext-at-rest kyverno-tests
+	@echo "[OK] k8s: all tests passed"
+
+# Every positive case runs on a cleared node: containerd skips decryption for
+# layers it already has, which would make the case pass without decrypting.
+decrypt-tests: setup
+	@$(call clear,right)
+	@$(EXPECT) jwe-on-right $(call IMG,enc-jwe) right running
+	@$(call clear,right)
+	@$(EXPECT) pkcs7-on-right $(call IMG,enc-pkcs7) right running
+	@echo "FINDING: without a usable key the pull error is either the decoder error"
+	@echo "         or a diff ID mismatch on an empty stream (sha256:e3b0c442...):"
+	@$(EXPECT) jwe-on-wrong $(call IMG,enc-jwe) wrong pullfail $(NOKEY_ERR)
+	@$(EXPECT) jwe-on-none $(call IMG,enc-jwe) none pullfail $(NOKEY_ERR)
+	@echo "FINDING: the Transfer Service pull path does not decrypt:"
+	@$(EXPECT) jwe-on-transfer $(call IMG,enc-jwe) transfer pullfail 'UnmarshalAny'
+	@echo "FINDING: explicit use_local_image_pull = true (version 3+ config) decrypts:"
+	@$(call clear,local)
+	@$(EXPECT) jwe-on-local $(call IMG,enc-jwe) local running
+	@n=$$($(KUBECTL) get node -l poc-key=local -o jsonpath='{.items[0].metadata.name}'); \
+	pid=$$(docker exec $$n systemctl show -p MainPID --value containerd); \
+	if docker exec $$n journalctl --no-pager _PID=$$pid | grep -q 'Falling back to local image pull'; then \
+		echo "[FAIL] $$n used the implicit fallback, not the explicit setting"; exit 1; fi; \
+	echo "[OK] $$n: local pull by explicit setting, no implicit fallback"
+	@echo "Product image, all layers or only the product layer encrypted:"
+	@$(call clear,right)
+	@$(EXPECT) app-all-on-right $(call IMG,app-enc-all) right running
+	@$(call clear,right)
+	@$(EXPECT) app-top-on-right $(call IMG,app-enc-top) right running
+	@$(call clear,none)
+	@$(EXPECT) app-top-on-none $(call IMG,app-enc-top) none pullfail $(NOKEY_ERR)
+	@echo "FINDING: a node without the key runs the encrypted image when it already"
+	@echo "         has the plaintext layers: unpack is skipped by diff ID, no decryption:"
+	@$(call clear,dedup)
+	@$(EXPECT) plain-on-dedup $(call IMG,plain) dedup running
+	@$(EXPECT) jwe-on-dedup $(call IMG,enc-jwe) dedup running
+
+# Decryption happens only at pull. With the key removed from the node, a pod
+# using the already pulled image still starts.
+cached-image: decrypt-tests
+	@$(call clear,right)
+	@$(EXPECT) jwe-cache-fill $(call IMG,enc-jwe) right running
+	@mv $(NODES)/right/enc.key $(NODES)/right-enc.key.off
+	@$(EXPECT) jwe-cached-nokey $(call IMG,enc-jwe) right running '' Never || \
+		{ mv $(NODES)/right-enc.key.off $(NODES)/right/enc.key; exit 1; }
+	@mv $(NODES)/right-enc.key.off $(NODES)/right/enc.key
+	@echo "FINDING: a cached decrypted image runs without the key on the node"
+
+# Unpacked layers are plaintext in the node snapshotter. The snapshot of the
+# decrypted base layer is located through a temporary read-only view.
+plaintext-at-rest: cached-image
+	@n=$$($(KUBECTL) get node -l poc-key=right -o jsonpath='{.items[0].metadata.name}'); \
+	docker exec $$n ctr -n k8s.io snapshots rm poc-at-rest >/dev/null 2>&1 || true; \
+	docker exec $$n ctr -n k8s.io snapshots view poc-at-rest $(CHAIN) >/dev/null; \
+	dir=$$(docker exec $$n ctr -n k8s.io snapshots mounts /mnt poc-at-rest | grep -o '/var/lib/containerd/[^ ]*/fs'); \
+	docker exec $$n ctr -n k8s.io snapshots rm poc-at-rest >/dev/null; \
+	v=$$(docker exec $$n cat $$dir/etc/alpine-release); \
+	[ -n "$$v" ] || { echo "[FAIL] no plaintext found in $$dir"; exit 1; }; \
+	echo "FINDING: plaintext on $$n: $$dir/etc/alpine-release = $$v"
+
+clean:
+	-kind delete cluster --name $(CLUSTER)
+
+include kyverno.mk
