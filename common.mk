@@ -60,14 +60,26 @@ KYVERNO_URL := https://github.com/kyverno/kyverno/releases/download/$(KYVERNO_VE
 KYVERNO_SHA256 := d3322cb346d3d42dd0f41e230b0d1d7bc5619960e1c36fdac4d9151d724b88e6
 KYVERNO_YAML := $(BUILD)/kyverno-$(KYVERNO_VERSION).yaml
 
-.PHONY: check-base registry keys plain kms provider
+.PHONY: check-base registry keys plain kms pq provider
 
-# Keyprovider: a static Go command from keyprovider/, and a local directory
-# of AES-256 keys standing in for a KMS. KMS_KEY is the key ID images are
-# encrypted for.
+# Keyprovider: a static Go command from keyprovider/, Go 1.26 for crypto/hpke.
+# Mode kms wraps with AES-256 keys from a directory standing in for a KMS;
+# KMS_KEY is the key ID images are encrypted for. Mode pq wraps with HPKE and
+# the X-Wing hybrid KEM (ML-KEM-768 plus X25519) for the key pair PQ_KEY in PQ.
 PROVIDER := $(BUILD)/poc-keyprovider
+GO_MIN := 1.26
 KMS := $(KEYS)/kms
 KMS_KEY := image-key
+PQ := $(KEYS)/pq
+PQ_KEY := image-pq
+
+# $(call kp-conf,file,provider name,mode,key dir): keyprovider configuration
+# running the POC provider on this host.
+define kp-conf
+	@mkdir -p $(dir $(1))
+	@jq -n --arg n $(2) --arg p $(PROVIDER) --arg m $(3) --arg d $(4) --arg l $(BUILD)/keyprovider.log \
+		'{"key-providers": {($$n): {"cmd": {"path": $$p, "args": [$$m, $$d, $$l]}}}}' > $(1)
+endef
 
 check-base:
 	$(call require,docker,https://docs.docker.com/engine/install/)
@@ -104,7 +116,12 @@ $(PROVIDER): $(ROOT)/keyprovider/main.go $(ROOT)/keyprovider/go.mod
 	@mkdir -p $(BUILD)
 	cd $(ROOT)/keyprovider && CGO_ENABLED=0 go build -trimpath -o $(PROVIDER) .
 
-provider: $(PROVIDER) kms
+pq: $(PROVIDER) keys
+	@test -f $(PQ)/$(PQ_KEY).key || { \
+		$(PROVIDER) keygen $(PQ) $(PQ_KEY); \
+		echo "OK: X-Wing key pair $(PQ_KEY) in $(PQ)"; }
+
+provider: $(PROVIDER) kms pq
 
 # Plaintext source image in the local registry.
 plain: registry

@@ -2,7 +2,7 @@
 
 <!-- cSpell:ignore ocicrypt,imgcrypt,containerd,skopeo,kyverno,cosign,sigstore -->
 <!-- cSpell:ignore keyprovider,snapshotter,dedup,simplesigning,referrers,crio -->
-<!-- cSpell:ignore softhsm,pkcs -->
+<!-- cSpell:ignore softhsm,pkcs,hpke,mlkem -->
 
 Can a container image be encrypted when it is built, stay encrypted in
 registries and on the way to an operator, and still be signed, admitted and run
@@ -18,7 +18,7 @@ Yes, with conditions:
 1. Nodes decrypt at pull, using only the container runtime and a key file:
    containerd with upstream `ctd-decoder`, or CRI-O. On containerd the key
    can instead stay in an HSM, through PKCS#11, and on both runtimes a
-   keyprovider command can fetch it from a KMS.
+   keyprovider command can fetch it from a KMS or unwrap it post-quantum.
 1. The conditions: containerd needs one configuration change, CRI-O only
    decrypts images referenced by tag, and admission works only with the legacy
    Cosign signature format, which Cosign v4 removes. Details in
@@ -84,7 +84,8 @@ Linux host with Docker and buildx, nothing run as root. Each directory's
 | skopeo | 1.24.1 or later, built with cgo for PKCS#11: `CGO_ENABLED=1 go install -tags "containers_image_openpgp exclude_graphdriver_btrfs" go.podman.io/skopeo/cmd/skopeo@v1.24.1` |
 | cosign | 3.1.3 or later |
 | kind | 0.32.0, node image Kubernetes 1.36.1, containerd 2.3.1 |
-| kubectl, go, gcc, git, jq, openssl, curl | current |
+| go | 1.26 or later, for `crypto/hpke` |
+| kubectl, gcc, git, jq, openssl, curl | current |
 | qemu-system-x86, qemu-utils, cloud-image-utils | Ubuntu 24.04 packages, plus read-write `/dev/kvm` |
 
 The kind cluster needs `fs.inotify.max_user_instances` of at least 512;
@@ -105,7 +106,8 @@ make test           # everything below, in order, about five minutes from clean
 
 # encrypt: skopeo and ocicrypt only, no cluster, under a minute.
 # Shows encryption for jwe, pkcs7, pkcs11, jwe plus pkcs11 of the same key
-# pair, a keyprovider, and two recipients, a decrypt round trip
+# pair, a KMS keyprovider, a post-quantum keyprovider, and two recipients,
+# a decrypt round trip
 # that restores the exact plaintext layers, wrong and missing keys, per-layer
 # encryption, and that oci-archive keeps the digest while docker-archive
 # refuses encrypted images.
@@ -120,7 +122,8 @@ make -C sign test
 # k8s: kind cluster with nine containerd nodes plus Kyverno, about three
 # minutes. Shows which nodes can run an encrypted image (key, wrong key, no
 # key, Transfer Service, explicit local pull, plaintext layers already
-# present, key in a SoftHSM2 token, keyprovider with a KMS key), cached
+# present, key in a SoftHSM2 token, keyprovider with a KMS key or a
+# post-quantum key), cached
 # images and plaintext at rest,
 # and Kyverno admitting the signed image and denying unsigned and
 # bundle-only ones.
@@ -129,13 +132,14 @@ make -C k8s test
 # crio: Ubuntu VM with CRI-O, a kubeadm cluster and Kyverno, under three
 # minutes. Shows CRI-O decryption with key files and its limits: no digest
 # references, no signature reading, no PKCS#11 in the release binary, and
-# Kyverno's digest rewrite breaking it; the keyprovider works.
+# Kyverno's digest rewrite breaking it; both keyprovider modes work.
 make -C crio test
 
 # Single cases inside a directory, for example:
 make -C k8s decrypt-tests       # node cases only, no Kyverno
 make -C k8s hsm-tests           # PKCS#11 cases only
-make -C k8s provider-tests      # keyprovider cases only
+make -C k8s provider-tests      # KMS keyprovider cases only
+make -C k8s pq-tests            # post-quantum keyprovider cases only
 make -C k8s kyverno-tests       # admission cases only
 make -C crio runtime-tests      # CRI-O through crictl only
 make -C crio admission-tests    # Kyverno on CRI-O only
@@ -188,6 +192,13 @@ make clean          # deletes the cluster, VM, registry, keys/ and build/
    layers already on the node skip decryption and so the KMS too. containerd
    reads the configuration from its default path; CRI-O needs
    `OCICRYPT_KEYPROVIDER_CONFIG` on the service.
+1. Post-quantum key wrapping works through the same provider, in its `pq`
+   mode: HPKE (RFC 9180) with the X-Wing hybrid KEM, ML-KEM-768 plus X25519,
+   from the Go 1.26 standard library. The build side encrypts with the public
+   key only; nodes need the provider and the private key, in the provider's
+   own directory. Both runtimes decrypt. A post-quantum image is only
+   protected as such when it has no other recipient: a `jwe` recipient next
+   to it lets the RSA key alone decrypt.
 1. Kyverno admits a legacy-signed encrypted image and denies unsigned ones,
    without ever needing the decryption key.
 1. CRI-O decrypts with a key file in `/etc/crio/keys`, but only for images
@@ -222,6 +233,8 @@ the test.
 | CRI-O rejects symlinked key files, and `pkcs7` needs the certificate next to the key | `crio` |
 | Without a readable `OCICRYPT_CONFIG` file, a PKCS#11 key file in the keys directory breaks all decryption on the node, key files included: `No ocicrypt config file was found`. The `/etc/ocicrypt-pkcs11.conf` named in the ocicrypt source comment is not read | `k8s` `hsm-tests` |
 | ocicrypt hands a keyprovider every private key file in the node key directory (`privkeys`), so a KMS provider receives the node's local keys on every unwrap | `k8s` `provider-tests` |
+| A classical recipient next to a post-quantum one voids the post-quantum protection: every recipient wraps the same layer key, so `enc.key` alone decrypts a `jwe` plus `pq` image, without any provider | `encrypt` `encrypt-pq` |
+| A private key ocicrypt does not know, here an X-Wing key, in the node key directory breaks all decryption on the node: `Unknown decryption key type`. Post-quantum keys cannot use the standard key file delivery path | `k8s` `pq-tests`, `crio` |
 | The CRI-O release binary is statically linked and cannot load a PKCS#11 module: `Please check module path`. A dynamically linked skopeo in the same VM, with the same key file and configuration, decrypts; that comparison was checked by hand | `crio` |
 | The legacy signature format verifies ECDSA only with SHA-256: a P-384 leaf fails with `invalid signature when validating ASN.1 encoded signature`. The leaf is P-256 | Observed while building the POC, not a test; recorded in `scripts/genkeys.sh` |
 
@@ -275,7 +288,7 @@ authority in signing.
 | `encrypt/` | Encrypt, assert, decrypt round trip, negative cases, transport, per-layer encryption of `app/` |
 | `sign/` | Legacy and bundle Cosign signatures over encrypted digests, re-wrap |
 | `k8s/` | kind cluster with decrypting containerd nodes, Kyverno admission; `hsm/` derives the node image with SoftHSM2 |
-| `keyprovider/` | Keyprovider command, Go standard library only, a key directory stands in for the KMS |
+| `keyprovider/` | Keyprovider command, Go standard library only: `kms` mode with a key directory standing in for the KMS, `pq` mode with X-Wing HPKE, and `keygen` |
 | `crio/` | Ubuntu 24.04 QEMU VM with CRI-O and a single-node kubeadm cluster with Kyverno |
 | `scripts/` | Key generation, encryption assertion, Kyverno policy |
 
@@ -290,7 +303,7 @@ Workers in the kind cluster, selected by the `poc-key` node label:
 | `dedup` | no key | Plaintext layers already present |
 | `local` | decryption key | `use_local_image_pull = true` set explicitly, the production node configuration |
 | `hsm` | `pkcs11:` URI, key in a SoftHSM2 token | Decryption through PKCS#11, no key file |
-| `provider` | none; keyprovider command and KMS key | Decryption through a keyprovider, no key file |
+| `provider` | none; keyprovider command, KMS key and X-Wing private key | Decryption through a keyprovider, no key file |
 
 The CRI-O VM runs with QEMU user networking, so it needs no root on the host;
 inside it the registry is `10.0.2.2:5010`. Runtime cases drive CRI-O with

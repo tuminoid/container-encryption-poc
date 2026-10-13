@@ -94,7 +94,7 @@ provision: files $(VM_DIR)/crio.tar.gz $(PROVIDER)
 
 images:
 	$(MAKE) -C ../sign sign-legacy sign-bundle
-	$(MAKE) -C ../encrypt encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-provider
+	$(MAKE) -C ../encrypt encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-provider encrypt-pq
 
 # Single-node kubeadm cluster on the VM's CRI-O, created once. The bridge CNI
 # shipped in the CRI-O bundle provides pod networking.
@@ -131,11 +131,12 @@ kyverno: kubernetes $(KYVERNO_YAML)
 
 setup: kyverno images
 
-copy-keys: keys kms vm
+copy-keys: keys provider vm
 	@$(VM) ssh 'mkdir -p /tmp/poc-keys'
 	@for f in enc.key enc.crt wrong.key; do $(VM) scp $(KEYS)/$$f /tmp/poc-keys/$$f; done
 	@$(VM) scp files/enc.yaml /tmp/poc-keys/enc.yaml
 	@$(VM) scp $(KMS)/$(KMS_KEY).key /tmp/poc-keys/kms.key
+	@$(VM) scp $(PQ)/$(PQ_KEY).key /tmp/poc-keys/pq.key
 
 runtime-tests: setup copy-keys
 	@$(VM) scp cases.sh /tmp/cases.sh

@@ -4,18 +4,19 @@
 include ../common.mk
 
 .PHONY: all check-tools setup test encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 \
-	encrypt-dual encrypt-provider multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
+	encrypt-dual encrypt-provider encrypt-pq multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
 	app-plain encrypt-layers
 
 all:
 	@echo "targets: test setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual"
-	@echo "         encrypt-provider multi-recipient decrypt"
+	@echo "         encrypt-provider encrypt-pq multi-recipient decrypt"
 	@echo "         decrypt-expect-fail transport transport-docker-archive"
 	@echo "         app-plain encrypt-layers"
 
 # pkcs11 recipients are compiled out of skopeo builds without cgo.
 check-tools: check-base
 	$(call require,go,https://go.dev/doc/install)
+	$(call min-version,go,$(shell go env GOVERSION 2>/dev/null | sed 's/^go//'),$(GO_MIN))
 	@go version -m "$$(command -v skopeo)" | grep -q 'CGO_ENABLED=1' || { \
 		echo "error: skopeo built without cgo, no pkcs11 support. Install with gcc present:"; \
 		echo "  CGO_ENABLED=1 go install -tags \"containers_image_openpgp exclude_graphdriver_btrfs\" go.podman.io/skopeo/cmd/skopeo@v$(SKOPEO_MIN)"; \
@@ -23,7 +24,8 @@ check-tools: check-base
 
 setup: check-tools keys plain
 
-test: setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-provider multi-recipient decrypt \
+test: setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-provider encrypt-pq \
+	multi-recipient decrypt \
 	decrypt-expect-fail transport transport-docker-archive encrypt-layers
 	@echo "[OK] encrypt: all tests passed"
 
@@ -56,9 +58,7 @@ KEYPROVIDER_CONF := $(BUILD)/keyprovider.json
 encrypt-provider: export OCICRYPT_KEYPROVIDER_CONFIG := $(KEYPROVIDER_CONF)
 
 $(KEYPROVIDER_CONF): Makefile
-	@mkdir -p $(BUILD)
-	@jq -n --arg p $(PROVIDER) --arg k $(KMS) --arg l $(BUILD)/keyprovider.log \
-		'{"key-providers": {"poc": {"cmd": {"path": $$p, "args": [$$k, $$l]}}}}' > $@
+	$(call kp-conf,$@,poc,kms,$(KMS))
 
 # Round trip through the provider, then a KMS outage at build time: skopeo
 # must fail rather than push an image, encrypted or not.
@@ -77,6 +77,47 @@ encrypt-provider: setup provider $(KEYPROVIDER_CONF)
 	@if skopeo inspect --raw --tls-verify=false $(call REF,enc-provider-nokms) >/dev/null 2>&1; then \
 		echo "[FAIL] an image was pushed despite the KMS outage"; exit 1; fi
 	@echo "[OK] KMS unavailable at encryption: skopeo fails, nothing pushed"
+
+# Post-quantum wrap through the pq keyprovider. The build side holds only the
+# public key: PQ_BUILD has a copy of the .pub file and nothing else. The node
+# side holds the private key; PQ_WRONG holds another key pair with the same ID.
+PQ_BUILD := $(BUILD)/pq-build
+PQ_WRONG := $(BUILD)/pq-wrong
+PQ_CONF := $(BUILD)/pq
+encrypt-pq: export OCICRYPT_KEYPROVIDER_CONFIG := $(PQ_CONF)/build.json
+
+$(PQ_CONF)/%.json: Makefile
+	$(call kp-conf,$@,pq,pq,$(if $(filter build,$*),$(PQ_BUILD),$(if $(filter wrong,$*),$(PQ_WRONG),$(PQ))))
+
+encrypt-pq: setup provider $(PQ_CONF)/build.json $(PQ_CONF)/node.json $(PQ_CONF)/wrong.json
+	@mkdir -p $(PQ_BUILD)
+	@install -m 644 $(PQ)/$(PQ_KEY).pub $(PQ_BUILD)/$(PQ_KEY).pub
+	@$(PROVIDER) keygen $(PQ_WRONG) $(PQ_KEY)
+	$(call encrypt,enc-pq,provider.pq,--encryption-key provider:pq:$(PQ_KEY))
+	@OCICRYPT_KEYPROVIDER_CONFIG=$(PQ_CONF)/node.json skopeo copy -q $(TLS) --decryption-key provider:pq \
+		$(call REF,enc-pq) $(call REF,dec-pq)
+	@want=$$(skopeo inspect --config --tls-verify=false $(call REF,plain) | jq -c .rootfs.diff_ids); \
+	have=$$(skopeo inspect --config --tls-verify=false $(call REF,dec-pq) | jq -c .rootfs.diff_ids); \
+	[ "$$have" = "$$want" ] || { echo "[FAIL] dec-pq diff_ids differ from plaintext"; exit 1; }; \
+	echo "[OK] dec-pq matches plaintext layers, encrypted with the public key only"
+	@if OCICRYPT_KEYPROVIDER_CONFIG=$(PQ_CONF)/wrong.json skopeo copy -q $(TLS) --decryption-key provider:pq \
+		$(call REF,enc-pq) $(call REF,dec-pq-wrong) 2>$(BUILD)/pq-wrong.err; then \
+		echo "[FAIL] enc-pq decrypted with the wrong X-Wing key"; exit 1; fi
+	@grep -q 'message authentication failed' $(BUILD)/pq-wrong.err || \
+		{ echo "[FAIL] unexpected error: $$(cat $(BUILD)/pq-wrong.err)"; exit 1; }
+	@echo "[OK] enc-pq: wrong X-Wing key rejected, HPKE authentication fails"
+	@if env -u OCICRYPT_KEYPROVIDER_CONFIG skopeo copy -q $(TLS) --decryption-key $(KEYS)/enc.key \
+		$(call REF,enc-pq) $(call REF,dec-pq-rsa) 2>$(BUILD)/pq-rsa.err; then \
+		echo "[FAIL] enc-pq decrypted with the RSA key"; exit 1; fi
+	@grep -q 'missing private key' $(BUILD)/pq-rsa.err || \
+		{ echo "[FAIL] unexpected error: $$(cat $(BUILD)/pq-rsa.err)"; exit 1; }
+	@echo "[OK] enc-pq: the RSA key cannot decrypt it"
+	@echo "FINDING: a jwe recipient next to pq voids the post-quantum protection:"
+	@echo "         the RSA key alone, without any provider, decrypts the image:"
+	$(call encrypt,enc-pq-jwe,jwe provider.pq,--encryption-key jwe:$(KEYS)/enc.pub --encryption-key provider:pq:$(PQ_KEY))
+	@env -u OCICRYPT_KEYPROVIDER_CONFIG skopeo copy -q $(TLS) --decryption-key $(KEYS)/enc.key \
+		$(call REF,enc-pq-jwe) $(call REF,dec-pq-jwe)
+	@echo "[OK] enc-pq-jwe decrypted with enc.key only"
 
 multi-recipient: setup
 	$(call encrypt,enc-multi,jwe,--encryption-key jwe:$(KEYS)/enc.pub --encryption-key jwe:$(KEYS)/alt.pub)

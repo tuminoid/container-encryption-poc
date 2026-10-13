@@ -13,7 +13,9 @@
 #             directory holds only a pkcs11: URI. Runs the derived node image
 #             built from hsm/
 #   provider  holds no key file: a keyprovider command unwraps the layer key
-#             with a KMS key, configured at the containerd default path
+#             with a KMS key, or with an X-Wing post-quantum private key in
+#             the provider's own directory, configured at the containerd
+#             default path
 #
 # Keys reach nodes as plain files in /etc/containerd/ocicrypt/keys, the
 # runtime default. Here they are bind mounts; on real platforms the node
@@ -47,11 +49,11 @@ HSM_NODE = $(shell $(KUBECTL) get node -l poc-key=hsm -o jsonpath='{.items[0].me
 
 .PHONY: all check-tools setup images ctd-decoder hsm-image node-files cluster \
 	transfer-node local-node hsm-node test decrypt-tests cached-image \
-	plaintext-at-rest hsm-tests provider-tests clean
+	plaintext-at-rest hsm-tests provider-tests pq-tests clean
 
 all:
 	@echo "targets: test setup decrypt-tests cached-image plaintext-at-rest hsm-tests"
-	@echo "         provider-tests kyverno-tests kyverno-install kyverno-policy clean"
+	@echo "         provider-tests pq-tests kyverno-tests kyverno-install kyverno-policy clean"
 
 check-tools: check-base
 	$(call require,go,https://go.dev/doc/install)
@@ -67,7 +69,7 @@ check-tools: check-base
 
 images:
 	$(MAKE) -C ../encrypt encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual \
-		encrypt-provider encrypt-layers
+		encrypt-provider encrypt-pq encrypt-layers
 
 $(CTD_DECODER):
 	@mkdir -p $(BUILD)
@@ -86,14 +88,18 @@ hsm-image:
 # Per-node key directories and registry host config. The pkcs7 recipient
 # needs the certificate next to the private key. The hsm node gets the
 # PKCS#11 key file: a URI naming the token, the key and the module. The
-# provider node gets an empty key directory, its own copy of the KMS key and
-# the keyprovider configuration with node paths.
+# provider node gets an empty key directory, its own copy of the KMS key, the
+# X-Wing private key in a provider directory, and the keyprovider
+# configuration with node paths. The X-Wing key cannot go into the standard
+# key directory: ocicrypt rejects the unknown key type there.
 node-files: keys provider
 	@mkdir -p $(NODES)/right $(NODES)/wrong $(NODES)/none $(NODES)/hsm \
-		$(NODES)/provider $(NODES)/provider-kms
+		$(NODES)/provider $(NODES)/provider-kms $(NODES)/provider-pq
 	@install -m 600 $(KMS)/$(KMS_KEY).key $(NODES)/provider-kms/$(KMS_KEY).key
-	@jq -n --arg p /usr/local/bin/poc-keyprovider --arg k /etc/poc-kms --arg l /var/log/poc-keyprovider.log \
-		'{"key-providers": {"poc": {"cmd": {"path": $$p, "args": [$$k, $$l]}}}}' > $(NODES)/provider.json
+	@install -m 600 $(PQ)/$(PQ_KEY).key $(NODES)/provider-pq/$(PQ_KEY).key
+	@jq -n --arg p /usr/local/bin/poc-keyprovider --arg l /var/log/poc-keyprovider.log \
+		'def kp(m; d): {"cmd": {"path": $$p, "args": [m, d, $$l]}}; {"key-providers": {"poc": kp("kms"; "/etc/poc-kms"), "pq": kp("pq"; "/etc/poc-pq")}}' \
+		> $(NODES)/provider.json
 	@{ echo 'pkcs11:'; \
 	echo '  uri: pkcs11:token=poc;object=enc;type=private?module-name=softhsm2&pin-value=$(HSM_PIN)'; \
 	} > $(NODES)/hsm/enc.yaml
@@ -128,6 +134,7 @@ $(BUILD)/kind.yaml: Makefile
 		[ $$k != provider ] || { \
 		echo "  - {hostPath: $(PROVIDER), containerPath: /usr/local/bin/poc-keyprovider, readOnly: true}"; \
 		echo "  - {hostPath: $(NODES)/provider-kms, containerPath: /etc/poc-kms, readOnly: true}"; \
+		echo "  - {hostPath: $(NODES)/provider-pq, containerPath: /etc/poc-pq, readOnly: true}"; \
 		echo "  - {hostPath: $(NODES)/provider.json, containerPath: /etc/containerd/ocicrypt/ocicrypt_keyprovider.conf, readOnly: true}"; }; \
 	done; \
 	} > $@
@@ -185,7 +192,7 @@ hsm-node: cluster
 
 setup: images cluster transfer-node local-node hsm-node
 
-test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests provider-tests \
+test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests provider-tests pq-tests \
 	kyverno-tests
 	@echo "[OK] k8s: all tests passed"
 
@@ -284,10 +291,11 @@ provider-tests: setup
 	@$(EXPECT) provider-on-provider $(call IMG,enc-provider) provider running
 	@$(call clear,right)
 	@$(EXPECT) provider-on-right $(call IMG,enc-provider) right pullfail $(NOKEY_ERR)
-	@echo "With the KMS unreachable the pull fails, with the provider's error in the pod event:"
+	@echo "With the KMS unreachable the pull fails, with the provider's error or the"
+	@echo "empty-stream diff ID mismatch in the pod event:"
 	@$(call clear,provider)
 	@mv $(NODES)/provider-kms/$(KMS_KEY).key $(NODES)/provider-kms.off
-	@$(EXPECT) provider-kms-down $(call IMG,enc-provider) provider pullfail 'KMS unavailable' || \
+	@$(EXPECT) provider-kms-down $(call IMG,enc-provider) provider pullfail 'KMS unavailable|wrong diff id "sha256:e3b0c442' || \
 		{ mv $(NODES)/provider-kms.off $(NODES)/provider-kms/$(KMS_KEY).key; exit 1; }
 	@mv $(NODES)/provider-kms.off $(NODES)/provider-kms/$(KMS_KEY).key
 	@echo "FINDING: ocicrypt hands the provider every private key file on the node:"
@@ -305,6 +313,26 @@ provider-tests: setup
 		grep -q "sha256:$$want" <<<"$$log" || { echo "[FAIL] provider did not receive $$k.key"; exit 1; }; \
 	done; \
 	echo "[OK] provider received both key files from the key directory, enc.key and alt.key"
+
+# Post-quantum: the provider node unwraps with its X-Wing private key.
+pq-tests: setup
+	@$(call clear,provider)
+	@$(EXPECT) pq-on-provider $(call IMG,enc-pq) provider running
+	@$(call clear,right)
+	@$(EXPECT) pq-on-right $(call IMG,enc-pq) right pullfail $(NOKEY_ERR)
+	@$(call clear,provider)
+	@mv $(NODES)/provider-pq/$(PQ_KEY).key $(NODES)/provider-pq.off
+	@$(EXPECT) pq-key-removed $(call IMG,enc-pq) provider pullfail '$(PQ_KEY).key: no such file|wrong diff id "sha256:e3b0c442' || \
+		{ mv $(NODES)/provider-pq.off $(NODES)/provider-pq/$(PQ_KEY).key; exit 1; }
+	@mv $(NODES)/provider-pq.off $(NODES)/provider-pq/$(PQ_KEY).key
+	@echo "FINDING: an X-Wing private key in the standard key directory breaks all"
+	@echo "         decryption on the node, jwe key files included:"
+	@$(call clear,provider)
+	@install -m 600 $(KEYS)/enc.key $(NODES)/provider/enc.key
+	@install -m 600 $(PQ)/$(PQ_KEY).key $(NODES)/provider/$(PQ_KEY).key
+	@$(EXPECT) jwe-with-pq-key-file $(call IMG,enc-jwe) provider pullfail 'Unknown decryption key type|wrong diff id "sha256:e3b0c442' || \
+		{ rm -f $(NODES)/provider/enc.key $(NODES)/provider/$(PQ_KEY).key; exit 1; }
+	@rm -f $(NODES)/provider/enc.key $(NODES)/provider/$(PQ_KEY).key
 
 clean:
 	-kind delete cluster --name $(CLUSTER)

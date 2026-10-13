@@ -173,5 +173,17 @@ expect provider-no-key-file "${R}:enc-provider" ok
 sudo rm -f /etc/poc-kms/image-key.key
 expect provider-kms-down "${R}:enc-provider" fail 'KMS unavailable'
 
+echo "Post-quantum: the provider unwraps with the X-Wing private key:"
+sudo install -d -m 700 /etc/poc-pq
+sudo install -m 600 /tmp/poc-keys/pq.key /etc/poc-pq/image-pq.key
+expect pq-no-key-file "${R}:enc-pq" ok
+sudo rm -f /etc/poc-pq/image-pq.key
+expect pq-key-removed "${R}:enc-pq" fail 'image-pq.key: no such file'
+echo "FINDING: on CRI-O too, an X-Wing key in the key directory breaks all decryption:"
+keys enc.key
+sudo install -m 600 /tmp/poc-keys/pq.key "${KEYS}/image-pq.key"
+expect jwe-with-pq-key-file "${R}:enc-jwe" fail 'Unknown decryption key type'
+sudo rm -f "${KEYS}/image-pq.key"
+
 clear_images
 exit "${fail}"
