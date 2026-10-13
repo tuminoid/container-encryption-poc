@@ -1,0 +1,2 @@
+pkcs11:
+  uri: pkcs11:token=poc;object=enc;type=private?module-name=softhsm2&pin-value=1234

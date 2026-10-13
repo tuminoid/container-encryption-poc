@@ -3,20 +3,26 @@
 
 include ../common.mk
 
-.PHONY: all check-tools setup test encrypt-jwe encrypt-pkcs7 multi-recipient \
-	decrypt decrypt-expect-fail transport transport-docker-archive \
+.PHONY: all check-tools setup test encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 \
+	encrypt-dual multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
 	app-plain encrypt-layers
 
 all:
-	@echo "targets: test setup encrypt-jwe encrypt-pkcs7 multi-recipient decrypt"
+	@echo "targets: test setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual"
+	@echo "         multi-recipient decrypt"
 	@echo "         decrypt-expect-fail transport transport-docker-archive"
 	@echo "         app-plain encrypt-layers"
 
+# pkcs11 recipients are compiled out of skopeo builds without cgo.
 check-tools: check-base
+	@go version -m "$$(command -v skopeo)" | grep -q 'CGO_ENABLED=1' || { \
+		echo "error: skopeo built without cgo, no pkcs11 support. Install with gcc present:"; \
+		echo "  CGO_ENABLED=1 go install -tags \"containers_image_openpgp exclude_graphdriver_btrfs\" go.podman.io/skopeo/cmd/skopeo@v$(SKOPEO_MIN)"; \
+		exit 1; }
 
 setup: check-tools keys plain
 
-test: setup encrypt-jwe encrypt-pkcs7 multi-recipient decrypt \
+test: setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual multi-recipient decrypt \
 	decrypt-expect-fail transport transport-docker-archive encrypt-layers
 	@echo "[OK] encrypt: all tests passed"
 
@@ -25,6 +31,22 @@ encrypt-jwe: setup
 
 encrypt-pkcs7: setup
 	$(call encrypt,enc-pkcs7,pkcs7,--encryption-key pkcs7:$(KEYS)/enc.crt)
+
+# pkcs11 recipients take the plain public key: the build side needs no HSM.
+# ocicrypt still requires a PKCS#11 configuration to encrypt; "internal" is
+# its built-in default. SoftHSM2 2.6 only unwraps RSA-OAEP with SHA-1, so the
+# wrap uses SHA-1; a real HSM keeps the SHA-256 default. The hash is recorded
+# in the image, so the node needs no such setting.
+encrypt-pkcs11 encrypt-dual: export OCICRYPT_CONFIG := internal
+encrypt-pkcs11 encrypt-dual: export OCICRYPT_OAEP_HASHALG := sha1
+
+encrypt-pkcs11: setup
+	$(call encrypt,enc-pkcs11,pkcs11,--encryption-key pkcs11:$(KEYS)/enc.pub)
+
+# One image for both key-file and HSM sites: jwe and pkcs11 recipients of the
+# same key pair.
+encrypt-dual: setup
+	$(call encrypt,enc-dual,jwe pkcs11,--encryption-key jwe:$(KEYS)/enc.pub --encryption-key pkcs11:$(KEYS)/enc.pub)
 
 multi-recipient: setup
 	$(call encrypt,enc-multi,jwe,--encryption-key jwe:$(KEYS)/enc.pub --encryption-key jwe:$(KEYS)/alt.pub)

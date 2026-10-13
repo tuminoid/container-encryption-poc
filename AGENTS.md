@@ -30,7 +30,8 @@ POC does and what it found.
 | `keys/` | Generated key material, git-ignored |
 | `build/` | ctd-decoder, imgcrypt checkout, node files, manifests, git-ignored |
 | container `encryption-poc-registry` | Shared registry on `127.0.0.1:5010` |
-| kind cluster `encryption-poc` | Control plane plus six workers |
+| kind cluster `encryption-poc` | Control plane plus seven workers |
+| image `encryption-poc-node-hsm` | Local kind node image with SoftHSM2, for the `hsm` worker |
 | QEMU VM `crio-poc` | CRI-O node with a kubeadm cluster and Kyverno, disk and state in `build/crio`, SSH on `127.0.0.1:2210` |
 
 `make clean` removes all of it.

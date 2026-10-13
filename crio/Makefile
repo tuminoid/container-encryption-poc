@@ -23,6 +23,7 @@ CRIO_SHA256 := b8824b49ac082fe0a445bab498e6b5c8daff90c680092c7f9f098c968c7f5370
 # Repository in files/kubernetes.list
 K8S_PKG := 1.37.1-1.1
 K8S_KEY_URL := https://pkgs.k8s.io/core:/stable:/v1.37/deb/Release.key
+SOFTHSM_PKG := 2.6.1-2.2ubuntu3
 
 # The host as seen from the VM through QEMU user networking; also in
 # files/50-poc-registry.conf and files/50-poc-sigstore.yaml.
@@ -63,22 +64,32 @@ files: vm
 	@for f in files/*; do $(VM) scp $$f /tmp/poc-files/$${f#files/}; done
 
 # Installs CRI-O only when the pinned version is not already running, and
-# restarts it only when its registry configuration changed.
+# restarts it only when its registry or ocicrypt configuration changed.
+# SoftHSM2 stands in for an HSM vendor's PKCS#11 module.
 provision: files $(VM_DIR)/crio.tar.gz
 	@if ! $(VM) ssh 'crio --version 2>/dev/null | grep -qx "crio version $(CRIO_VERSION)"'; then \
 		$(VM) scp $(VM_DIR)/crio.tar.gz /tmp/crio.tar.gz; \
 		$(VM) ssh 'set -e; cd /tmp && tar xzf crio.tar.gz && cd cri-o && sudo bash ./install >/dev/null 2>&1'; \
 	fi
-	@$(VM) ssh 'set -e; conf=/etc/containers/registries.conf.d/50-poc.conf; \
+	@$(VM) ssh 'set -e; \
+		if ! dpkg-query -W -f "\$${Version}" softhsm2 2>/dev/null | grep -qx "$(SOFTHSM_PKG)"; then \
+			sudo apt-get update -qq; \
+			sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq softhsm2=$(SOFTHSM_PKG) >/dev/null 2>&1; fi; \
 		sudo systemctl daemon-reload; sudo systemctl enable --now crio >/dev/null 2>&1; \
-		if ! cmp -s /tmp/poc-files/50-poc-registry.conf $$conf; then \
-			sudo install -m 0644 /tmp/poc-files/50-poc-registry.conf $$conf; \
-			sudo systemctl restart crio; fi'
+		restart=; \
+		for f in 50-poc-registry.conf:/etc/containers/registries.conf.d/50-poc.conf \
+			ocicrypt.conf:/etc/crio/ocicrypt.conf \
+			50-ocicrypt.conf:/etc/systemd/system/crio.service.d/50-ocicrypt.conf; do \
+			src=/tmp/poc-files/$${f%%:*}; dst=$${f#*:}; \
+			cmp -s $$src $$dst && continue; \
+			sudo mkdir -p $${dst%/*}; sudo install -m 0644 $$src $$dst; restart=1; \
+		done; \
+		if [ -n "$$restart" ]; then sudo systemctl daemon-reload; sudo systemctl restart crio; fi'
 	@echo "OK: CRI-O $(CRIO_VERSION) running in the VM"
 
 images:
 	$(MAKE) -C ../sign sign-legacy sign-bundle
-	$(MAKE) -C ../encrypt encrypt-pkcs7
+	$(MAKE) -C ../encrypt encrypt-pkcs7 encrypt-pkcs11 encrypt-dual
 
 # Single-node kubeadm cluster on the VM's CRI-O, created once. The bridge CNI
 # shipped in the CRI-O bundle provides pod networking.
@@ -118,6 +129,7 @@ setup: kyverno images
 copy-keys: keys vm
 	@$(VM) ssh 'mkdir -p /tmp/poc-keys'
 	@for f in enc.key enc.crt wrong.key; do $(VM) scp $(KEYS)/$$f /tmp/poc-keys/$$f; done
+	@$(VM) scp files/enc.yaml /tmp/poc-keys/enc.yaml
 
 runtime-tests: setup copy-keys
 	@$(VM) scp cases.sh /tmp/cases.sh

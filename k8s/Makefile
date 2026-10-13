@@ -9,6 +9,9 @@
 #   dedup     holds no key, but already has the plaintext image
 #   local     holds the key, explicit use_local_image_pull in a version 3+
 #             configuration: the setting a production node needs
+#   hsm       holds no key file: the key is in a SoftHSM2 token, the key
+#             directory holds only a pkcs11: URI. Runs the derived node image
+#             built from hsm/
 #
 # Keys reach nodes as plain files in /etc/containerd/ocicrypt/keys, the
 # runtime default. Here they are bind mounts; on real platforms the node
@@ -20,6 +23,8 @@ include ../common.mk
 CLUSTER := encryption-poc
 # kind v0.32.0 default node image: Kubernetes v1.36.1, containerd v2.3.1
 NODE_IMAGE := kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5
+HSM_IMAGE := encryption-poc-node-hsm:v1.36.1
+HSM_PIN := 1234
 IMGCRYPT_VERSION := v2.0.3
 CTD_DECODER := $(BUILD)/ctd-decoder
 NODES := $(BUILD)/nodes
@@ -35,17 +40,20 @@ CHAIN = $(shell skopeo inspect --config --tls-verify=false $(call REF,plain) | j
 # $(call clear,poc-key): drop POC images and their plaintext snapshots from a
 # node, so the next encrypted pull must decrypt.
 clear = ./clear-node.sh $(1) $(CLUSTER_REGISTRY) $(CHAIN)
+HSM_NODE = $(shell $(KUBECTL) get node -l poc-key=hsm -o jsonpath='{.items[0].metadata.name}')
 
-.PHONY: all check-tools setup images ctd-decoder node-files cluster \
-	transfer-node local-node test decrypt-tests cached-image plaintext-at-rest clean
+.PHONY: all check-tools setup images ctd-decoder hsm-image node-files cluster \
+	transfer-node local-node hsm-node test decrypt-tests cached-image \
+	plaintext-at-rest hsm-tests clean
 
 all:
-	@echo "targets: test setup decrypt-tests cached-image plaintext-at-rest clean"
+	@echo "targets: test setup decrypt-tests cached-image plaintext-at-rest hsm-tests clean"
 	@echo "         kyverno-tests kyverno-install kyverno-policy"
 
 check-tools: check-base
 	$(call require,go,https://go.dev/doc/install)
 	$(call require,git,sudo apt install git)
+	$(call require,gcc,sudo apt install gcc)
 	$(call require,kind,go install sigs.k8s.io/kind@v0.32.0)
 	$(call require,kubectl,https://kubernetes.io/docs/tasks/tools/)
 	@[ "$$(sysctl -n fs.inotify.max_user_instances)" -ge 512 ] || { \
@@ -55,21 +63,30 @@ check-tools: check-base
 		exit 1; }
 
 images:
-	$(MAKE) -C ../encrypt encrypt-jwe encrypt-pkcs7 encrypt-layers
+	$(MAKE) -C ../encrypt encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-layers
 
 $(CTD_DECODER):
 	@mkdir -p $(BUILD)
 	@test -d $(BUILD)/imgcrypt || git clone -q --depth 1 -b $(IMGCRYPT_VERSION) \
 		https://github.com/containerd/imgcrypt $(BUILD)/imgcrypt 2>/dev/null
-	cd $(BUILD)/imgcrypt/cmd && CGO_ENABLED=0 go build -o $(CTD_DECODER) ./ctd-decoder/
+	cd $(BUILD)/imgcrypt/cmd && CGO_ENABLED=1 go build -o $(CTD_DECODER) ./ctd-decoder/
 	@echo "OK: built ctd-decoder $(IMGCRYPT_VERSION)"
 
 ctd-decoder: $(CTD_DECODER)
 
+hsm-image:
+	@docker image inspect $(HSM_IMAGE) >/dev/null 2>&1 || { \
+		docker build -q --build-arg NODE_IMAGE=$(NODE_IMAGE) -t $(HSM_IMAGE) hsm >/dev/null; \
+		echo "OK: built $(HSM_IMAGE)"; }
+
 # Per-node key directories and registry host config. The pkcs7 recipient
-# needs the certificate next to the private key.
+# needs the certificate next to the private key. The hsm node gets the
+# PKCS#11 key file: a URI naming the token, the key and the module.
 node-files: keys
-	@mkdir -p $(NODES)/right $(NODES)/wrong $(NODES)/none
+	@mkdir -p $(NODES)/right $(NODES)/wrong $(NODES)/none $(NODES)/hsm
+	@{ echo 'pkcs11:'; \
+	echo '  uri: pkcs11:token=poc;object=enc;type=private?module-name=softhsm2&pin-value=$(HSM_PIN)'; \
+	} > $(NODES)/hsm/enc.yaml
 	@install -m 600 $(KEYS)/enc.key $(NODES)/right/enc.key
 	@install -m 644 $(KEYS)/enc.crt $(NODES)/right/enc.crt
 	@install -m 600 $(KEYS)/wrong.key $(NODES)/wrong/wrong.key
@@ -88,9 +105,11 @@ $(BUILD)/kind.yaml: Makefile
 	echo '    config_path = "/etc/containerd/certs.d"'; \
 	echo 'nodes:'; \
 	echo '- role: control-plane'; \
-	for k in right wrong none transfer dedup local; do \
+	echo '  image: $(NODE_IMAGE)'; \
+	for k in right wrong none transfer dedup local hsm; do \
 		d=$$k; [ $$k = transfer ] || [ $$k = local ] && d=right; [ $$k = dedup ] && d=none; \
 		echo '- role: worker'; \
+		i='$(NODE_IMAGE)'; [ $$k != hsm ] || i='$(HSM_IMAGE)'; echo "  image: $$i"; \
 		echo "  labels: {poc-key: $$k}"; \
 		echo '  extraMounts:'; \
 		echo "  - {hostPath: $(CTD_DECODER), containerPath: /usr/local/bin/ctd-decoder, readOnly: true}"; \
@@ -99,9 +118,9 @@ $(BUILD)/kind.yaml: Makefile
 	done; \
 	} > $@
 
-cluster: check-tools registry ctd-decoder node-files $(BUILD)/kind.yaml
+cluster: check-tools registry ctd-decoder hsm-image node-files $(BUILD)/kind.yaml
 	@kind get clusters 2>/dev/null | grep -qx $(CLUSTER) || \
-		kind create cluster --name $(CLUSTER) --image $(NODE_IMAGE) --config $(BUILD)/kind.yaml
+		kind create cluster --name $(CLUSTER) --config $(BUILD)/kind.yaml
 	@[ "$$(docker inspect -f '{{json .NetworkSettings.Networks.kind}}' $(REGISTRY_NAME))" != null ] || \
 		docker network connect kind $(REGISTRY_NAME)
 	@$(KUBECTL) wait --for=condition=Ready node --all --timeout=180s >/dev/null
@@ -134,9 +153,25 @@ local-node: cluster
 	docker exec $$n containerd config dump 2>/dev/null | grep -q 'discard_unpacked_layers = false' || { \
 		echo "[FAIL] $$n: explicit local pull configuration not effective"; exit 1; }
 
-setup: images cluster transfer-node local-node
+# The site imports the delivered private key into its HSM once; afterwards
+# the key exists only in the token. The PIN sits in the node key file.
+define hsm-token
+	@docker exec $(HSM_NODE) softhsm2-util --show-slots 2>/dev/null | grep -q 'Label: *poc *$$' || { \
+		docker exec -i $(HSM_NODE) sh -c 'umask 077; cat > /root/enc.key && \
+			softhsm2-util --init-token --free --label poc \
+			--pin $(HSM_PIN) --so-pin $(HSM_PIN) >/dev/null && \
+			softhsm2-util --import /root/enc.key --token poc --label enc --id 01 \
+			--pin $(HSM_PIN) >/dev/null || { softhsm2-util --delete-token --token poc >/dev/null; \
+			rm -f /root/enc.key; exit 1; }; rm -f /root/enc.key' < $(KEYS)/enc.key; \
+		echo "OK: enc.key imported into the SoftHSM2 token on $(HSM_NODE)"; }
+endef
 
-test: setup decrypt-tests cached-image plaintext-at-rest kyverno-tests
+hsm-node: cluster
+	$(hsm-token)
+
+setup: images cluster transfer-node local-node hsm-node
+
+test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests kyverno-tests
 	@echo "[OK] k8s: all tests passed"
 
 # Every positive case runs on a cleared node: containerd skips decryption for
@@ -196,7 +231,38 @@ plaintext-at-rest: cached-image
 	[ -n "$$v" ] || { echo "[FAIL] no plaintext found in $$dir"; exit 1; }; \
 	echo "FINDING: plaintext on $$n: $$dir/etc/alpine-release = $$v"
 
+# The hsm node decrypts through the HSM only; it has no key file.
+hsm-tests: setup
+	@$(call clear,hsm)
+	@$(EXPECT) pkcs11-on-hsm $(call IMG,enc-pkcs11) hsm running
+	@echo "One image for key-file and HSM sites, jwe and pkcs11 recipients:"
+	@$(call clear,hsm)
+	@$(EXPECT) dual-on-hsm $(call IMG,enc-dual) hsm running
+	@$(call clear,right)
+	@$(EXPECT) dual-on-right $(call IMG,enc-dual) right running
+	@echo "The recipient type is fixed at encryption: a jwe-only image fails on the hsm node:"
+	@$(call clear,hsm)
+	@$(EXPECT) jwe-on-hsm $(call IMG,enc-jwe) hsm pullfail $(NOKEY_ERR)
+	@$(call clear,hsm)
+	@docker exec $(HSM_NODE) softhsm2-util --delete-token --token poc >/dev/null
+	@$(EXPECT) pkcs11-token-removed $(call IMG,enc-pkcs11) hsm pullfail 'Could not find a pkcs11 key' || \
+		{ $(MAKE) -s hsm-node; exit 1; }
+	$(hsm-token)
+	@echo "FINDING: without the OCICRYPT_CONFIG file a PKCS#11 key file breaks all"
+	@echo "         decryption on the node, key files included; the documented"
+	@echo "         /etc/ocicrypt-pkcs11.conf is not read:"
+	@$(call clear,hsm)
+	@install -m 600 $(KEYS)/enc.key $(NODES)/hsm/enc.key
+	@docker exec $(HSM_NODE) mv /etc/containerd/ocicrypt/ocicrypt.conf /etc/containerd/ocicrypt/ocicrypt.conf.off
+	@restore() { docker exec $(HSM_NODE) mv /etc/containerd/ocicrypt/ocicrypt.conf.off \
+		/etc/containerd/ocicrypt/ocicrypt.conf; rm -f $(NODES)/hsm/enc.key; }; \
+	docker exec $(HSM_NODE) test -f /etc/ocicrypt-pkcs11.conf || { restore; exit 1; }; \
+	$(EXPECT) jwe-hsm-no-config $(call IMG,enc-jwe) hsm pullfail 'No ocicrypt config file was found' || \
+		{ restore; exit 1; }; \
+	restore
+
 clean:
 	-kind delete cluster --name $(CLUSTER)
+	-docker rmi $(HSM_IMAGE) >/dev/null 2>&1
 
 include kyverno.mk

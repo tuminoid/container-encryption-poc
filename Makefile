@@ -32,11 +32,12 @@ lint:
 	shellcheck scripts/*.sh k8s/*.sh crio/*.sh
 	markdownlint-cli2 "**/*.md"
 
-# Removes only what this POC created: its cluster, its VM, its registry
-# container and the generated keys/ and build/ directories in this repository.
+# Removes only what this POC created: its cluster and node image, its VM,
+# its registry container and the generated keys/ and build/ directories in
+# this repository.
 clean:
 	-$(MAKE) -C crio clean
-	-kind delete cluster --name encryption-poc
+	-$(MAKE) -C k8s clean
 	-docker rm -f $(REGISTRY_NAME)
 	-docker rmi $(REGISTRY)/$(REPO):app-plain
 	rm -rf ./keys ./build

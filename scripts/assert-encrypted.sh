@@ -3,7 +3,7 @@
 # for each given recipient scheme. skopeo does not warn when it leaves an image
 # unencrypted, so every encrypt step is followed by this check.
 #
-# usage: assert-encrypted.sh <docker://ref> <scheme>...   (scheme: jwe, pkcs7)
+# usage: assert-encrypted.sh <docker://ref> <scheme>...   (scheme: jwe, pkcs7, pkcs11)
 
 set -eu
 

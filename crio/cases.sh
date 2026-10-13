@@ -34,7 +34,7 @@ clear_pod() {
 # keys <file>...: exactly these files from /tmp/poc-keys in the key directory
 keys() {
     sudo mkdir -p "${KEYS}"
-    sudo rm -f "${KEYS}/enc.key" "${KEYS}/enc.crt" "${KEYS}/wrong.key"
+    sudo rm -f "${KEYS}/enc.key" "${KEYS}/enc.crt" "${KEYS}/wrong.key" "${KEYS}/enc.yaml"
     for f in "$@"; do
         sudo install -m 600 "/tmp/poc-keys/${f}" "${KEYS}/${f}"
     done
@@ -147,6 +147,23 @@ else
     echo "[FAIL] plaintext-at-rest: no readable plaintext layer in storage"
     fail=1
 fi
+
+# The SoftHSM2 token holding enc.key, created once.
+if ! sudo softhsm2-util --show-slots 2>/dev/null | grep -q 'Label: *poc *$'; then
+    if ! { sudo softhsm2-util --init-token --free --label poc --pin 1234 --so-pin 1234 >/dev/null &&
+        sudo softhsm2-util --import /tmp/poc-keys/enc.key --token poc --label enc --id 01 \
+            --pin 1234 >/dev/null; }; then
+        sudo softhsm2-util --delete-token --token poc >/dev/null 2>&1
+        echo "[FAIL] SoftHSM2 token"
+        exit 1
+    fi
+fi
+
+echo "FINDING: the static CRI-O release binary cannot load a PKCS#11 module:"
+keys enc.yaml
+expect pkcs11-with-token "${R}:enc-pkcs11" fail 'Please check module path'
+keys enc.key
+expect dual-with-key-file "${R}:enc-dual" ok
 
 clear_images
 exit "${fail}"
