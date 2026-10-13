@@ -2,15 +2,16 @@
 #   encrypt: ocicrypt encryption, decryption and transport with skopeo
 #   sign:    Cosign BYO-PKI signature over the encrypted digest
 #   k8s:     kind cluster whose nodes decrypt at pull, plus Kyverno admission
+#   crio:    CRI-O decryption in a QEMU VM
 
 include common.mk
 
-.PHONY: all test encrypt sign k8s lint clean
+.PHONY: all test encrypt sign k8s crio lint clean
 
 all:
-	@echo "targets: test encrypt sign k8s lint clean"
+	@echo "targets: test encrypt sign k8s crio lint clean"
 
-test: encrypt sign k8s
+test: encrypt sign k8s crio
 	@echo "[OK] all POC tests done, see findings above"
 
 encrypt:
@@ -22,15 +23,19 @@ sign:
 k8s:
 	$(MAKE) -C k8s test
 
+crio:
+	$(MAKE) -C crio test
+
 lint:
 	$(call require,shellcheck,sudo apt install shellcheck)
 	$(call require,markdownlint-cli2,https://github.com/DavidAnson/markdownlint-cli2#install)
-	shellcheck scripts/*.sh k8s/*.sh
+	shellcheck scripts/*.sh k8s/*.sh crio/*.sh
 	markdownlint-cli2 "**/*.md"
 
-# Removes only what this POC created: its cluster, its registry container and
-# the generated keys/ and build/ directories in this repository.
+# Removes only what this POC created: its cluster, its VM, its registry
+# container and the generated keys/ and build/ directories in this repository.
 clean:
+	-$(MAKE) -C crio clean
 	-kind delete cluster --name encryption-poc
 	-docker rm -f $(REGISTRY_NAME)
 	-docker rmi $(REGISTRY)/$(REPO):app-plain

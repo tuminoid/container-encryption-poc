@@ -183,7 +183,7 @@ the test.
 | Unpacked layers are plaintext in the node snapshotter | `k8s` `plaintext-at-rest` |
 | Without a usable key the pull error varies: decoder error, or a diff ID mismatch on an empty stream (`sha256:e3b0c442...`) | `k8s` `decrypt-tests` |
 | skopeo cannot add a recipient to an encrypted image: `--encryption-key and --decryption-key cannot be specified together` | `sign` `rewrap-invalidates` |
-| `pkcs7` decryption needs the recipient certificate next to the private key | Not asserted here; the certificate is installed with the key everywhere |
+| `pkcs7` decryption needs the recipient certificate next to the private key | `crio` `pkcs7-without-cert`; the certificate is installed with the key everywhere |
 | Kyverno 1.19.1 does not see Sigstore bundle signatures that `cosign verify` accepts; bundle-only images are denied with `no signatures found` | `k8s` `kyverno-tests` |
 | CRI-O cannot pull an encrypted image by digest: `should be decrypted, but we can't modify the manifest: Destination specifies a digest`. Decryption rewrites the manifest, which a digest reference forbids | `crio` |
 | CRI-O cannot decrypt a signed image once it reads sigstore attachments (`use-sigstore-attachments`), whatever the policy: `Would invalidate signatures`. Runtime signature verification and decryption exclude each other on CRI-O too | `crio` |
@@ -217,9 +217,10 @@ passes admission with a private PKI.
 
 Admission of encrypted images depends on the legacy Cosign signature format.
 When Cosign v4 removes it, signing for admission breaks until Kyverno can
-verify private-PKI bundles. The test `k8s` `adm-encrypted-bundle` asserts
-that bundle-only images are denied; when Kyverno starts admitting them, that
-test fails, and that is the signal to move signing to bundles. Watch, as of 2026-10-13:
+verify private-PKI bundles. The tests `k8s` `adm-encrypted-bundle` and `crio`
+`tag-bundle-only` assert that bundle-only images are denied; when Kyverno
+starts admitting them, those tests fail, and that is the signal to move
+signing to bundles. Watch, as of 2026-10-13:
 
 | Item | State | Effect |
 | -- | -- | -- |

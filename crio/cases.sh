@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# CRI-O decryption cases. Runs INSIDE the VM, as the poc user with sudo.
+# Every case sets the key directory and the signature attachment config it
+# needs and removes all images first, so cases are independent and repeatable.
+#
+# usage: cases.sh <registry/repo> <enc-jwe digest> <base layer ID>
+
+set -u
+
+R="${1:?registry/repo}"
+JWE_DIGEST="${2:?enc-jwe digest}"
+LAYER="${3:?base layer ID}"
+KEYS=/etc/crio/keys
+SIGSTORE=/etc/containers/registries.d/50-poc.yaml
+fail=0
+
+# The kubelet removes pods it did not create, including the crictl test pod.
+# Pause it for these cases; the control plane containers keep running.
+if systemctl is-active --quiet kubelet; then
+    sudo systemctl stop kubelet
+    trap 'sudo systemctl start kubelet' EXIT
+fi
+
+# Only POC images and the POC test pod are touched: the VM also runs a
+# kubeadm control plane on the same CRI-O.
+clear_images() {
+    sudo crictl images | awk -v r="${R%%/*}/" 'index($1, r) == 1 {print $3}' |
+        xargs -r sudo crictl rmi >/dev/null 2>&1
+}
+clear_pod() {
+    sudo crictl pods --name '^poc$' -q | xargs -r sudo crictl rmp -f >/dev/null 2>&1
+}
+
+# keys <file>...: exactly these files from /tmp/poc-keys in the key directory
+keys() {
+    sudo mkdir -p "${KEYS}"
+    sudo rm -f "${KEYS}/enc.key" "${KEYS}/enc.crt" "${KEYS}/wrong.key"
+    for f in "$@"; do
+        sudo install -m 600 "/tmp/poc-keys/${f}" "${KEYS}/${f}"
+    done
+}
+
+# attachments on|off: whether containers/image reads sigstore signatures
+attachments() {
+    if [[ "$1" == on ]]; then
+        sudo mkdir -p "${SIGSTORE%/*}"
+        sudo install -m 0644 /tmp/poc-files/50-poc-sigstore.yaml "${SIGSTORE}"
+    else
+        sudo rm -f "${SIGSTORE}"
+    fi
+}
+
+# expect <name> <ref> ok|fail [regex]
+expect() {
+    local name="$1" ref="$2" want="$3" regex="${4:-}" out got
+    clear_images
+    if out="$(sudo crictl pull "${ref}" 2>&1)"; then got=ok; else got=fail; fi
+    out="$(tr '\n' ' ' <<<"${out}")"
+    if [[ "${got}" != "${want}" ]]; then
+        echo "[FAIL] ${name}: expected ${want}, got ${got}: ${out:0:300}"
+        fail=1
+    elif [[ -n "${regex}" ]] && ! grep -Eq "${regex}" <<<"${out}"; then
+        echo "[FAIL] ${name}: ${got}, but not with /${regex}/: ${out:0:300}"
+        fail=1
+    else
+        echo "[OK] ${name}: ${got}${regex:+, matched /${regex}/}"
+    fi
+}
+
+# run_cached <name>: start a container from the already pulled enc-jwe image
+run_cached() {
+    local pod ctr out
+    cat >/tmp/poc-pod.json <<EOF
+{"metadata":{"name":"poc","namespace":"default","uid":"poc"},
+ "linux":{"security_context":{"namespace_options":{"network":2}}}}
+EOF
+    cat >/tmp/poc-ctr.json <<EOF
+{"metadata":{"name":"poc"},"image":{"image":"${R}:enc-jwe"},
+ "command":["cat","/etc/alpine-release"]}
+EOF
+    clear_pod
+    pod="$(sudo crictl runp /tmp/poc-pod.json 2>/dev/null)" &&
+        ctr="$(sudo crictl create "${pod}" /tmp/poc-ctr.json /tmp/poc-pod.json 2>/dev/null)" &&
+        sudo crictl start "${ctr}" >/dev/null && sleep 2 &&
+        out="$(sudo crictl logs "${ctr}" 2>/dev/null)"
+    clear_pod
+    if [[ -n "${out:-}" ]]; then
+        echo "[OK] $1: container ran, /etc/alpine-release = ${out}"
+    else
+        echo "[FAIL] $1: container did not run"
+        fail=1
+    fi
+}
+
+NOKEY='missing private key|none of the private keys could be used'
+
+attachments off
+keys enc.key
+expect jwe-with-key "${R}:enc-jwe" ok
+keys enc.key enc.crt
+expect pkcs7-with-key-and-cert "${R}:enc-pkcs7" ok
+keys enc.key
+expect pkcs7-without-cert "${R}:enc-pkcs7" fail "${NOKEY}"
+keys wrong.key
+expect jwe-wrong-key "${R}:enc-jwe" fail "${NOKEY}"
+keys
+expect jwe-no-key "${R}:enc-jwe" fail "${NOKEY}"
+sudo ln -s /tmp/poc-keys/enc.key "${KEYS}/enc.key"
+expect jwe-symlinked-key "${R}:enc-jwe" fail 'symbolic links not supported'
+
+echo "FINDING: CRI-O cannot pull an encrypted image by digest:"
+keys enc.key
+expect jwe-by-digest "${R}@${JWE_DIGEST}" fail 'Destination specifies a digest'
+
+echo "FINDING: CRI-O cannot decrypt a signed image when it reads signatures,"
+echo "         whatever the policy: decryption rewrites the manifest:"
+attachments on
+expect jwe-signed-attachments-on "${R}:enc-jwe" fail 'Would invalidate signatures'
+expect jwe-bundle-only-attachments-on "${R}:enc-bundle" ok
+attachments off
+
+echo "FINDING: unlike containerd, CRI-O decrypts even when the plaintext layers"
+echo "         are already present, so a node without the key cannot run it:"
+keys
+expect plain-first "${R}:plain" ok
+out="$(sudo crictl pull "${R}:enc-jwe" 2>&1)" && got=ok || got=fail
+if [[ "${got}" == fail ]] && grep -Eq "${NOKEY}" <<<"${out}"; then
+    echo "[OK] jwe-after-plaintext-no-key: fail, matched /${NOKEY}/"
+else
+    echo "[FAIL] jwe-after-plaintext-no-key: expected decryption failure, got ${got}: ${out:0:300}"
+    fail=1
+fi
+
+echo "FINDING: a cached decrypted image runs without the key on the node:"
+keys enc.key
+expect cache-fill "${R}:enc-jwe" ok
+keys
+run_cached jwe-cached-no-key
+
+keys enc.key
+expect at-rest-fill "${R}:enc-jwe" ok
+f="/var/lib/containers/storage/overlay/${LAYER#sha256:}/diff/etc/alpine-release"
+v="$( [[ -n "${f}" ]] && sudo cat "${f}" 2>/dev/null || true)"
+if [[ -n "${v}" ]]; then
+    echo "FINDING: plaintext layer on the node: ${f} = ${v}"
+else
+    echo "[FAIL] plaintext-at-rest: no readable plaintext layer in storage"
+    fail=1
+fi
+
+clear_images
+exit "${fail}"
