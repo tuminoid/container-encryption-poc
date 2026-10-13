@@ -65,8 +65,9 @@ files: vm
 
 # Installs CRI-O only when the pinned version is not already running, and
 # restarts it only when its registry or ocicrypt configuration changed.
-# SoftHSM2 stands in for an HSM vendor's PKCS#11 module.
-provision: files $(VM_DIR)/crio.tar.gz
+# SoftHSM2 stands in for an HSM vendor's PKCS#11 module. The keyprovider is
+# a command CRI-O runs per pull, so replacing it needs no restart.
+provision: files $(VM_DIR)/crio.tar.gz $(PROVIDER)
 	@if ! $(VM) ssh 'crio --version 2>/dev/null | grep -qx "crio version $(CRIO_VERSION)"'; then \
 		$(VM) scp $(VM_DIR)/crio.tar.gz /tmp/crio.tar.gz; \
 		$(VM) ssh 'set -e; cd /tmp && tar xzf crio.tar.gz && cd cri-o && sudo bash ./install >/dev/null 2>&1'; \
@@ -79,17 +80,21 @@ provision: files $(VM_DIR)/crio.tar.gz
 		restart=; \
 		for f in 50-poc-registry.conf:/etc/containers/registries.conf.d/50-poc.conf \
 			ocicrypt.conf:/etc/crio/ocicrypt.conf \
+			ocicrypt_keyprovider.conf:/etc/crio/ocicrypt_keyprovider.conf \
 			50-ocicrypt.conf:/etc/systemd/system/crio.service.d/50-ocicrypt.conf; do \
 			src=/tmp/poc-files/$${f%%:*}; dst=$${f#*:}; \
 			cmp -s $$src $$dst && continue; \
 			sudo mkdir -p $${dst%/*}; sudo install -m 0644 $$src $$dst; restart=1; \
 		done; \
 		if [ -n "$$restart" ]; then sudo systemctl daemon-reload; sudo systemctl restart crio; fi'
+	@$(VM) scp $(PROVIDER) /tmp/poc-keyprovider
+	@$(VM) ssh 'cmp -s /tmp/poc-keyprovider /usr/local/bin/poc-keyprovider || \
+		sudo install -m 0755 /tmp/poc-keyprovider /usr/local/bin/poc-keyprovider'
 	@echo "OK: CRI-O $(CRIO_VERSION) running in the VM"
 
 images:
 	$(MAKE) -C ../sign sign-legacy sign-bundle
-	$(MAKE) -C ../encrypt encrypt-pkcs7 encrypt-pkcs11 encrypt-dual
+	$(MAKE) -C ../encrypt encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-provider
 
 # Single-node kubeadm cluster on the VM's CRI-O, created once. The bridge CNI
 # shipped in the CRI-O bundle provides pod networking.
@@ -126,10 +131,11 @@ kyverno: kubernetes $(KYVERNO_YAML)
 
 setup: kyverno images
 
-copy-keys: keys vm
+copy-keys: keys kms vm
 	@$(VM) ssh 'mkdir -p /tmp/poc-keys'
 	@for f in enc.key enc.crt wrong.key; do $(VM) scp $(KEYS)/$$f /tmp/poc-keys/$$f; done
 	@$(VM) scp files/enc.yaml /tmp/poc-keys/enc.yaml
+	@$(VM) scp $(KMS)/$(KMS_KEY).key /tmp/poc-keys/kms.key
 
 runtime-tests: setup copy-keys
 	@$(VM) scp cases.sh /tmp/cases.sh

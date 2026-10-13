@@ -30,6 +30,8 @@ lint:
 	$(call require,shellcheck,sudo apt install shellcheck)
 	$(call require,markdownlint-cli2,https://github.com/DavidAnson/markdownlint-cli2#install)
 	shellcheck scripts/*.sh k8s/*.sh crio/*.sh
+	@test -z "$$(gofmt -l keyprovider)" || { gofmt -l keyprovider; exit 1; }
+	cd keyprovider && go vet ./...
 	markdownlint-cli2 "**/*.md"
 
 # Removes only what this POC created: its cluster and node image, its VM,

@@ -60,7 +60,14 @@ KYVERNO_URL := https://github.com/kyverno/kyverno/releases/download/$(KYVERNO_VE
 KYVERNO_SHA256 := d3322cb346d3d42dd0f41e230b0d1d7bc5619960e1c36fdac4d9151d724b88e6
 KYVERNO_YAML := $(BUILD)/kyverno-$(KYVERNO_VERSION).yaml
 
-.PHONY: check-base registry keys plain
+.PHONY: check-base registry keys plain kms provider
+
+# Keyprovider: a static Go command from keyprovider/, and a local directory
+# of AES-256 keys standing in for a KMS. KMS_KEY is the key ID images are
+# encrypted for.
+PROVIDER := $(BUILD)/poc-keyprovider
+KMS := $(KEYS)/kms
+KMS_KEY := image-key
 
 check-base:
 	$(call require,docker,https://docs.docker.com/engine/install/)
@@ -86,6 +93,18 @@ registry:
 
 keys:
 	@$(SCRIPTS)/genkeys.sh $(KEYS)
+
+kms: keys
+	@test -f $(KMS)/$(KMS_KEY).key || { \
+		mkdir -p -m 700 $(KMS); \
+		(umask 077; openssl rand -out $(KMS)/$(KMS_KEY).key 32); \
+		echo "OK: KMS key $(KMS_KEY) in $(KMS)"; }
+
+$(PROVIDER): $(ROOT)/keyprovider/main.go $(ROOT)/keyprovider/go.mod
+	@mkdir -p $(BUILD)
+	cd $(ROOT)/keyprovider && CGO_ENABLED=0 go build -trimpath -o $(PROVIDER) .
+
+provider: $(PROVIDER) kms
 
 # Plaintext source image in the local registry.
 plain: registry

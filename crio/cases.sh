@@ -165,5 +165,13 @@ expect pkcs11-with-token "${R}:enc-pkcs11" fail 'Please check module path'
 keys enc.key
 expect dual-with-key-file "${R}:enc-dual" ok
 
+echo "Keyprovider: the static release binary runs the provider command:"
+sudo install -d -m 700 /etc/poc-kms
+sudo install -m 600 /tmp/poc-keys/kms.key /etc/poc-kms/image-key.key
+keys
+expect provider-no-key-file "${R}:enc-provider" ok
+sudo rm -f /etc/poc-kms/image-key.key
+expect provider-kms-down "${R}:enc-provider" fail 'KMS unavailable'
+
 clear_images
 exit "${fail}"

@@ -20,17 +20,18 @@ POC does and what it found.
 1. Pin versions: images by digest, downloads by checksum, sources by tag.
 1. A finding is asserted by a test and printed with a `FINDING:` line, so an
    upstream behaviour change fails the build.
-1. `make lint` passes: shellcheck on scripts, markdownlint-cli2 on Markdown.
+1. `make lint` passes: shellcheck on scripts, gofmt and go vet on Go,
+   markdownlint-cli2 on Markdown.
    Plain ASCII, no emojis, Mermaid instead of ASCII art.
 
 ## State
 
 | Path | Content |
 | -- | -- |
-| `keys/` | Generated key material, git-ignored |
-| `build/` | ctd-decoder, imgcrypt checkout, node files, manifests, git-ignored |
+| `keys/` | Generated key material, `keys/kms/` the keyprovider's KMS keys, git-ignored |
+| `build/` | ctd-decoder, keyprovider, imgcrypt checkout, node files, manifests, git-ignored |
 | container `encryption-poc-registry` | Shared registry on `127.0.0.1:5010` |
-| kind cluster `encryption-poc` | Control plane plus seven workers |
+| kind cluster `encryption-poc` | Control plane plus eight workers |
 | image `encryption-poc-node-hsm` | Local kind node image with SoftHSM2, for the `hsm` worker |
 | QEMU VM `crio-poc` | CRI-O node with a kubeadm cluster and Kyverno, disk and state in `build/crio`, SSH on `127.0.0.1:2210` |
 

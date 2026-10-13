@@ -12,6 +12,8 @@
 #   hsm       holds no key file: the key is in a SoftHSM2 token, the key
 #             directory holds only a pkcs11: URI. Runs the derived node image
 #             built from hsm/
+#   provider  holds no key file: a keyprovider command unwraps the layer key
+#             with a KMS key, configured at the containerd default path
 #
 # Keys reach nodes as plain files in /etc/containerd/ocicrypt/keys, the
 # runtime default. Here they are bind mounts; on real platforms the node
@@ -40,15 +42,16 @@ CHAIN = $(shell skopeo inspect --config --tls-verify=false $(call REF,plain) | j
 # $(call clear,poc-key): drop POC images and their plaintext snapshots from a
 # node, so the next encrypted pull must decrypt.
 clear = ./clear-node.sh $(1) $(CLUSTER_REGISTRY) $(CHAIN)
+PROVIDER_NODE = $(shell $(KUBECTL) get node -l poc-key=provider -o jsonpath='{.items[0].metadata.name}')
 HSM_NODE = $(shell $(KUBECTL) get node -l poc-key=hsm -o jsonpath='{.items[0].metadata.name}')
 
 .PHONY: all check-tools setup images ctd-decoder hsm-image node-files cluster \
 	transfer-node local-node hsm-node test decrypt-tests cached-image \
-	plaintext-at-rest hsm-tests clean
+	plaintext-at-rest hsm-tests provider-tests clean
 
 all:
-	@echo "targets: test setup decrypt-tests cached-image plaintext-at-rest hsm-tests clean"
-	@echo "         kyverno-tests kyverno-install kyverno-policy"
+	@echo "targets: test setup decrypt-tests cached-image plaintext-at-rest hsm-tests"
+	@echo "         provider-tests kyverno-tests kyverno-install kyverno-policy clean"
 
 check-tools: check-base
 	$(call require,go,https://go.dev/doc/install)
@@ -63,7 +66,8 @@ check-tools: check-base
 		exit 1; }
 
 images:
-	$(MAKE) -C ../encrypt encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-layers
+	$(MAKE) -C ../encrypt encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual \
+		encrypt-provider encrypt-layers
 
 $(CTD_DECODER):
 	@mkdir -p $(BUILD)
@@ -81,9 +85,15 @@ hsm-image:
 
 # Per-node key directories and registry host config. The pkcs7 recipient
 # needs the certificate next to the private key. The hsm node gets the
-# PKCS#11 key file: a URI naming the token, the key and the module.
-node-files: keys
-	@mkdir -p $(NODES)/right $(NODES)/wrong $(NODES)/none $(NODES)/hsm
+# PKCS#11 key file: a URI naming the token, the key and the module. The
+# provider node gets an empty key directory, its own copy of the KMS key and
+# the keyprovider configuration with node paths.
+node-files: keys provider
+	@mkdir -p $(NODES)/right $(NODES)/wrong $(NODES)/none $(NODES)/hsm \
+		$(NODES)/provider $(NODES)/provider-kms
+	@install -m 600 $(KMS)/$(KMS_KEY).key $(NODES)/provider-kms/$(KMS_KEY).key
+	@jq -n --arg p /usr/local/bin/poc-keyprovider --arg k /etc/poc-kms --arg l /var/log/poc-keyprovider.log \
+		'{"key-providers": {"poc": {"cmd": {"path": $$p, "args": [$$k, $$l]}}}}' > $(NODES)/provider.json
 	@{ echo 'pkcs11:'; \
 	echo '  uri: pkcs11:token=poc;object=enc;type=private?module-name=softhsm2&pin-value=$(HSM_PIN)'; \
 	} > $(NODES)/hsm/enc.yaml
@@ -106,7 +116,7 @@ $(BUILD)/kind.yaml: Makefile
 	echo 'nodes:'; \
 	echo '- role: control-plane'; \
 	echo '  image: $(NODE_IMAGE)'; \
-	for k in right wrong none transfer dedup local hsm; do \
+	for k in right wrong none transfer dedup local hsm provider; do \
 		d=$$k; [ $$k = transfer ] || [ $$k = local ] && d=right; [ $$k = dedup ] && d=none; \
 		echo '- role: worker'; \
 		i='$(NODE_IMAGE)'; [ $$k != hsm ] || i='$(HSM_IMAGE)'; echo "  image: $$i"; \
@@ -115,6 +125,10 @@ $(BUILD)/kind.yaml: Makefile
 		echo "  - {hostPath: $(CTD_DECODER), containerPath: /usr/local/bin/ctd-decoder, readOnly: true}"; \
 		echo "  - {hostPath: $(NODES)/$$d, containerPath: /etc/containerd/ocicrypt/keys, readOnly: true}"; \
 		echo "  - {hostPath: $(BUILD)/certs.d, containerPath: /etc/containerd/certs.d, readOnly: true}"; \
+		[ $$k != provider ] || { \
+		echo "  - {hostPath: $(PROVIDER), containerPath: /usr/local/bin/poc-keyprovider, readOnly: true}"; \
+		echo "  - {hostPath: $(NODES)/provider-kms, containerPath: /etc/poc-kms, readOnly: true}"; \
+		echo "  - {hostPath: $(NODES)/provider.json, containerPath: /etc/containerd/ocicrypt/ocicrypt_keyprovider.conf, readOnly: true}"; }; \
 	done; \
 	} > $@
 
@@ -171,7 +185,8 @@ hsm-node: cluster
 
 setup: images cluster transfer-node local-node hsm-node
 
-test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests kyverno-tests
+test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests provider-tests \
+	kyverno-tests
 	@echo "[OK] k8s: all tests passed"
 
 # Every positive case runs on a cleared node: containerd skips decryption for
@@ -260,6 +275,36 @@ hsm-tests: setup
 	$(EXPECT) jwe-hsm-no-config $(call IMG,enc-jwe) hsm pullfail 'No ocicrypt config file was found' || \
 		{ restore; exit 1; }; \
 	restore
+
+# The provider node has no key file: ctd-decoder runs the provider command,
+# which unwraps the layer key with the KMS key. Removing the node's KMS key
+# copy stands for an unreachable KMS.
+provider-tests: setup
+	@$(call clear,provider)
+	@$(EXPECT) provider-on-provider $(call IMG,enc-provider) provider running
+	@$(call clear,right)
+	@$(EXPECT) provider-on-right $(call IMG,enc-provider) right pullfail $(NOKEY_ERR)
+	@echo "With the KMS unreachable the pull fails, with the provider's error in the pod event:"
+	@$(call clear,provider)
+	@mv $(NODES)/provider-kms/$(KMS_KEY).key $(NODES)/provider-kms.off
+	@$(EXPECT) provider-kms-down $(call IMG,enc-provider) provider pullfail 'KMS unavailable' || \
+		{ mv $(NODES)/provider-kms.off $(NODES)/provider-kms/$(KMS_KEY).key; exit 1; }
+	@mv $(NODES)/provider-kms.off $(NODES)/provider-kms/$(KMS_KEY).key
+	@echo "FINDING: ocicrypt hands the provider every private key file on the node:"
+	@$(call clear,provider)
+	@install -m 600 $(KEYS)/enc.key $(NODES)/provider/enc.key
+	@install -m 600 $(KEYS)/alt.key $(NODES)/provider/alt.key
+	@docker exec $(PROVIDER_NODE) sh -c ': > /var/log/poc-keyprovider.log'
+	@$(EXPECT) provider-with-key-files $(call IMG,enc-provider) provider running || \
+		{ rm -f $(NODES)/provider/enc.key $(NODES)/provider/alt.key; exit 1; }
+	@rm -f $(NODES)/provider/enc.key $(NODES)/provider/alt.key
+	@log=$$(docker exec $(PROVIDER_NODE) cat /var/log/poc-keyprovider.log); \
+	grep -q 'privkeys=2:' <<<"$$log" || { echo "[FAIL] provider did not receive 2 private keys: $$log"; exit 1; }; \
+	for k in enc alt; do \
+		want=$$(sha256sum $(KEYS)/$$k.key | cut -c1-16); \
+		grep -q "sha256:$$want" <<<"$$log" || { echo "[FAIL] provider did not receive $$k.key"; exit 1; }; \
+	done; \
+	echo "[OK] provider received both key files from the key directory, enc.key and alt.key"
 
 clean:
 	-kind delete cluster --name $(CLUSTER)

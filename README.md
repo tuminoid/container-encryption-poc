@@ -17,7 +17,8 @@ Yes, with conditions:
    ever holding the decryption key.
 1. Nodes decrypt at pull, using only the container runtime and a key file:
    containerd with upstream `ctd-decoder`, or CRI-O. On containerd the key
-   can instead stay in an HSM, through PKCS#11.
+   can instead stay in an HSM, through PKCS#11, and on both runtimes a
+   keyprovider command can fetch it from a KMS.
 1. The conditions: containerd needs one configuration change, CRI-O only
    decrypts images referenced by tag, and admission works only with the legacy
    Cosign signature format, which Cosign v4 removes. Details in
@@ -50,7 +51,7 @@ make test
 
 The first run checks for the tools it needs and stops with the install command
 for the first one missing; see [Requirements](#requirements). It then downloads
-about 750 MB, builds a local registry, an eight-node kind cluster and an Ubuntu
+about 750 MB, builds a local registry, a nine-node kind cluster and an Ubuntu
 VM with CRI-O, and runs every test. Expect about five minutes from clean and
 two minutes on later runs.
 
@@ -104,7 +105,7 @@ make test           # everything below, in order, about five minutes from clean
 
 # encrypt: skopeo and ocicrypt only, no cluster, under a minute.
 # Shows encryption for jwe, pkcs7, pkcs11, jwe plus pkcs11 of the same key
-# pair, and two recipients, a decrypt round trip
+# pair, a keyprovider, and two recipients, a decrypt round trip
 # that restores the exact plaintext layers, wrong and missing keys, per-layer
 # encryption, and that oci-archive keeps the digest while docker-archive
 # refuses encrypted images.
@@ -116,10 +117,11 @@ make -C encrypt test
 # recipients means re-encrypt and re-sign.
 make -C sign test
 
-# k8s: kind cluster with eight containerd nodes plus Kyverno, about three
+# k8s: kind cluster with nine containerd nodes plus Kyverno, about three
 # minutes. Shows which nodes can run an encrypted image (key, wrong key, no
 # key, Transfer Service, explicit local pull, plaintext layers already
-# present, key in a SoftHSM2 token), cached images and plaintext at rest,
+# present, key in a SoftHSM2 token, keyprovider with a KMS key), cached
+# images and plaintext at rest,
 # and Kyverno admitting the signed image and denying unsigned and
 # bundle-only ones.
 make -C k8s test
@@ -127,12 +129,13 @@ make -C k8s test
 # crio: Ubuntu VM with CRI-O, a kubeadm cluster and Kyverno, under three
 # minutes. Shows CRI-O decryption with key files and its limits: no digest
 # references, no signature reading, no PKCS#11 in the release binary, and
-# Kyverno's digest rewrite breaking it.
+# Kyverno's digest rewrite breaking it; the keyprovider works.
 make -C crio test
 
 # Single cases inside a directory, for example:
 make -C k8s decrypt-tests       # node cases only, no Kyverno
 make -C k8s hsm-tests           # PKCS#11 cases only
+make -C k8s provider-tests      # keyprovider cases only
 make -C k8s kyverno-tests       # admission cases only
 make -C crio runtime-tests      # CRI-O through crictl only
 make -C crio admission-tests    # Kyverno on CRI-O only
@@ -175,6 +178,16 @@ make clean          # deletes the cluster, VM, registry, keys/ and build/
    SoftHSM2 2.6 unwraps RSA-OAEP only with SHA-1, so the POC encrypts with
    `OCICRYPT_OAEP_HASHALG=sha1`; the hash is recorded in the image, so nodes
    need no such setting, and a real HSM keeps the SHA-256 default.
+1. A keyprovider, here `keyprovider/`, a small Go command that wraps the
+   layer key with AES-256-GCM under a KMS key, replaces node keys entirely:
+   the node holds only the provider and its configuration, and the image
+   carries only a KMS key ID. Both runtimes run it, including the static
+   CRI-O binary that cannot load PKCS#11 modules. Every decryption then needs
+   the KMS: with it unreachable the pull fails, and so does encryption,
+   without pushing anything. Cached images and, on containerd, plaintext
+   layers already on the node skip decryption and so the KMS too. containerd
+   reads the configuration from its default path; CRI-O needs
+   `OCICRYPT_KEYPROVIDER_CONFIG` on the service.
 1. Kyverno admits a legacy-signed encrypted image and denies unsigned ones,
    without ever needing the decryption key.
 1. CRI-O decrypts with a key file in `/etc/crio/keys`, but only for images
@@ -208,6 +221,7 @@ the test.
 | Kyverno's default `mutateDigest` rewrites `image:tag` to `image:tag@sha256:...` at admission, after which CRI-O fails with `Destination specifies a digest`. With `mutateDigest: false` and `verifyDigest: false` the signed encrypted image is admitted and runs by tag | `crio` `admission-tests` |
 | CRI-O rejects symlinked key files, and `pkcs7` needs the certificate next to the key | `crio` |
 | Without a readable `OCICRYPT_CONFIG` file, a PKCS#11 key file in the keys directory breaks all decryption on the node, key files included: `No ocicrypt config file was found`. The `/etc/ocicrypt-pkcs11.conf` named in the ocicrypt source comment is not read | `k8s` `hsm-tests` |
+| ocicrypt hands a keyprovider every private key file in the node key directory (`privkeys`), so a KMS provider receives the node's local keys on every unwrap | `k8s` `provider-tests` |
 | The CRI-O release binary is statically linked and cannot load a PKCS#11 module: `Please check module path`. A dynamically linked skopeo in the same VM, with the same key file and configuration, decrypts; that comparison was checked by hand | `crio` |
 | The legacy signature format verifies ECDSA only with SHA-256: a P-384 leaf fails with `invalid signature when validating ASN.1 encoded signature`. The leaf is P-256 | Observed while building the POC, not a test; recorded in `scripts/genkeys.sh` |
 
@@ -261,6 +275,7 @@ authority in signing.
 | `encrypt/` | Encrypt, assert, decrypt round trip, negative cases, transport, per-layer encryption of `app/` |
 | `sign/` | Legacy and bundle Cosign signatures over encrypted digests, re-wrap |
 | `k8s/` | kind cluster with decrypting containerd nodes, Kyverno admission; `hsm/` derives the node image with SoftHSM2 |
+| `keyprovider/` | Keyprovider command, Go standard library only, a key directory stands in for the KMS |
 | `crio/` | Ubuntu 24.04 QEMU VM with CRI-O and a single-node kubeadm cluster with Kyverno |
 | `scripts/` | Key generation, encryption assertion, Kyverno policy |
 
@@ -275,6 +290,7 @@ Workers in the kind cluster, selected by the `poc-key` node label:
 | `dedup` | no key | Plaintext layers already present |
 | `local` | decryption key | `use_local_image_pull = true` set explicitly, the production node configuration |
 | `hsm` | `pkcs11:` URI, key in a SoftHSM2 token | Decryption through PKCS#11, no key file |
+| `provider` | none; keyprovider command and KMS key | Decryption through a keyprovider, no key file |
 
 The CRI-O VM runs with QEMU user networking, so it needs no root on the host;
 inside it the registry is `10.0.2.2:5010`. Runtime cases drive CRI-O with

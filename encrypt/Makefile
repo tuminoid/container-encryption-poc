@@ -4,17 +4,18 @@
 include ../common.mk
 
 .PHONY: all check-tools setup test encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 \
-	encrypt-dual multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
+	encrypt-dual encrypt-provider multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
 	app-plain encrypt-layers
 
 all:
 	@echo "targets: test setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual"
-	@echo "         multi-recipient decrypt"
+	@echo "         encrypt-provider multi-recipient decrypt"
 	@echo "         decrypt-expect-fail transport transport-docker-archive"
 	@echo "         app-plain encrypt-layers"
 
 # pkcs11 recipients are compiled out of skopeo builds without cgo.
 check-tools: check-base
+	$(call require,go,https://go.dev/doc/install)
 	@go version -m "$$(command -v skopeo)" | grep -q 'CGO_ENABLED=1' || { \
 		echo "error: skopeo built without cgo, no pkcs11 support. Install with gcc present:"; \
 		echo "  CGO_ENABLED=1 go install -tags \"containers_image_openpgp exclude_graphdriver_btrfs\" go.podman.io/skopeo/cmd/skopeo@v$(SKOPEO_MIN)"; \
@@ -22,7 +23,7 @@ check-tools: check-base
 
 setup: check-tools keys plain
 
-test: setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual multi-recipient decrypt \
+test: setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-provider multi-recipient decrypt \
 	decrypt-expect-fail transport transport-docker-archive encrypt-layers
 	@echo "[OK] encrypt: all tests passed"
 
@@ -47,6 +48,35 @@ encrypt-pkcs11: setup
 # same key pair.
 encrypt-dual: setup
 	$(call encrypt,enc-dual,jwe pkcs11,--encryption-key jwe:$(KEYS)/enc.pub --encryption-key pkcs11:$(KEYS)/enc.pub)
+
+# Keyprovider recipient: ocicrypt runs the provider command to wrap and
+# unwrap the layer key, configured by OCICRYPT_KEYPROVIDER_CONFIG. The KMS
+# key ID is the only recipient material in the image.
+KEYPROVIDER_CONF := $(BUILD)/keyprovider.json
+encrypt-provider: export OCICRYPT_KEYPROVIDER_CONFIG := $(KEYPROVIDER_CONF)
+
+$(KEYPROVIDER_CONF): Makefile
+	@mkdir -p $(BUILD)
+	@jq -n --arg p $(PROVIDER) --arg k $(KMS) --arg l $(BUILD)/keyprovider.log \
+		'{"key-providers": {"poc": {"cmd": {"path": $$p, "args": [$$k, $$l]}}}}' > $@
+
+# Round trip through the provider, then a KMS outage at build time: skopeo
+# must fail rather than push an image, encrypted or not.
+encrypt-provider: setup provider $(KEYPROVIDER_CONF)
+	$(call encrypt,enc-provider,provider.poc,--encryption-key provider:poc:$(KMS_KEY))
+	@skopeo copy -q $(TLS) --decryption-key provider:poc $(call REF,enc-provider) $(call REF,dec-provider)
+	@want=$$(skopeo inspect --config --tls-verify=false $(call REF,plain) | jq -c .rootfs.diff_ids); \
+	have=$$(skopeo inspect --config --tls-verify=false $(call REF,dec-provider) | jq -c .rootfs.diff_ids); \
+	[ "$$have" = "$$want" ] || { echo "[FAIL] dec-provider diff_ids differ from plaintext"; exit 1; }; \
+	echo "[OK] dec-provider matches plaintext layers"
+	@if skopeo copy -q $(TLS) --encryption-key provider:poc:absent \
+		$(call REF,plain) $(call REF,enc-provider-nokms) 2>$(BUILD)/provider-nokms.err; then \
+		echo "[FAIL] encrypted with an unavailable KMS key"; exit 1; fi
+	@grep -q 'KMS unavailable' $(BUILD)/provider-nokms.err || \
+		{ echo "[FAIL] unexpected error: $$(cat $(BUILD)/provider-nokms.err)"; exit 1; }
+	@if skopeo inspect --raw --tls-verify=false $(call REF,enc-provider-nokms) >/dev/null 2>&1; then \
+		echo "[FAIL] an image was pushed despite the KMS outage"; exit 1; fi
+	@echo "[OK] KMS unavailable at encryption: skopeo fails, nothing pushed"
 
 multi-recipient: setup
 	$(call encrypt,enc-multi,jwe,--encryption-key jwe:$(KEYS)/enc.pub --encryption-key jwe:$(KEYS)/alt.pub)
