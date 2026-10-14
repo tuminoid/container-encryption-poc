@@ -1,0 +1,4 @@
+apiVersion: v2
+name: poc-chart
+description: Minimal chart for the non-image artifact cases
+version: 0.1.0

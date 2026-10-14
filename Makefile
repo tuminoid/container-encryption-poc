@@ -41,5 +41,6 @@ clean:
 	-$(MAKE) -C crio clean
 	-$(MAKE) -C k8s clean
 	-docker rm -f $(REGISTRY_NAME)
-	-docker rmi $(REGISTRY)/$(REPO):app-plain $(REGISTRY)/$(REPO):layers-plain
+	-docker rmi $(REGISTRY)/$(REPO):app-plain $(REGISTRY)/$(REPO):layers-plain \
+		$(REGISTRY)/$(REPO):chart-plain
 	rm -rf ./keys ./build

@@ -5,17 +5,20 @@ include ../common.mk
 
 .PHONY: all check-tools setup test encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 \
 	encrypt-dual encrypt-provider encrypt-pq multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
-	app-plain encrypt-layers layers-plain many-keys many-recipients
+	app-plain encrypt-layers layers-plain many-keys many-recipients \
+	chart-artifact chart-image artifacts
 
 all:
 	@echo "targets: test setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual"
 	@echo "         encrypt-provider encrypt-pq multi-recipient decrypt"
 	@echo "         decrypt-expect-fail transport transport-docker-archive"
 	@echo "         app-plain encrypt-layers layers-plain many-keys many-recipients"
+	@echo "         chart-artifact chart-image artifacts"
 
 # pkcs11 recipients are compiled out of skopeo builds without cgo.
 check-tools: check-base
 	$(call require,go,https://go.dev/doc/install)
+	$(call require,helm,https://helm.sh/docs/intro/install/)
 	$(call min-version,go,$(shell go env GOVERSION 2>/dev/null | sed 's/^go//'),$(GO_MIN))
 	@go version -m "$$(command -v skopeo)" | grep -q 'CGO_ENABLED=1' || { \
 		echo "error: skopeo built without cgo, no pkcs11 support. Install with gcc present:"; \
@@ -27,7 +30,7 @@ setup: check-tools keys plain
 test: setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-provider encrypt-pq \
 	multi-recipient decrypt \
 	decrypt-expect-fail transport transport-docker-archive encrypt-layers \
-	many-recipients
+	many-recipients artifacts
 	@echo "[OK] encrypt: all tests passed"
 
 encrypt-jwe: setup
@@ -272,3 +275,66 @@ many-recipients: layers-plain many-keys
 		echo "[FAIL] enc-many-over was stored"; exit 1; fi; \
 	echo "[OK] 450 recipients on 10 layers, manifest $$size bytes: push refused, request body too large"
 	@rm -rf $(BUILD)/many-over
+
+# A minimal Helm chart from chart/, pushed as an OCI artifact with Helm's own
+# media types, once.
+CHART_DIR := $(BUILD)/chart
+CHART_TGZ := $(CHART_DIR)/poc-chart-0.1.0.tgz
+CHART_REF := docker://$(REGISTRY)/charts/poc-chart
+CHART_LAYER := application/vnd.cncf.helm.chart.content.v1.tar+gzip
+
+$(CHART_TGZ): chart/Chart.yaml chart/templates/configmap.yaml
+	@mkdir -p $(CHART_DIR)
+	@helm package chart -d $(CHART_DIR) >/dev/null
+
+chart-artifact: setup $(CHART_TGZ)
+	@skopeo inspect --raw --tls-verify=false $(CHART_REF):0.1.0 >/dev/null 2>&1 || { \
+		helm push $(CHART_TGZ) oci://$(REGISTRY)/charts --plain-http >/dev/null 2>&1 || \
+			{ echo "[FAIL] helm push"; exit 1; }; \
+		echo "OK: Helm chart at $(REGISTRY)/charts/poc-chart:0.1.0"; }
+
+# The work-around: the packaged chart as the only layer of a scratch image.
+chart-image: setup $(CHART_TGZ)
+	@skopeo inspect --tls-verify=false $(call REF,chart-plain) >/dev/null 2>&1 || { \
+		printf 'FROM scratch\nCOPY poc-chart-0.1.0.tgz /chart/\n' | \
+			docker build -q --provenance=false --sbom=false -t $(REGISTRY)/$(REPO):chart-plain \
+			-f - $(CHART_DIR) >/dev/null; \
+		docker push -q $(REGISTRY)/$(REPO):chart-plain >/dev/null; \
+		echo "OK: chart in an image layer at $(REGISTRY)/$(REPO):chart-plain"; }
+
+# skopeo copies the chart artifact but encrypts only image layer media types.
+# Wrapped in an image layer the chart encrypts, but Helm consumes only its own
+# media types, so the operator decrypts and extracts it before use.
+artifacts: chart-artifact chart-image
+	@skopeo copy -q $(TLS) $(CHART_REF):0.1.0 $(CHART_REF):copy
+	@a=sha256:$$(skopeo inspect --raw --tls-verify=false $(CHART_REF):0.1.0 | sha256sum | cut -d' ' -f1); \
+	b=sha256:$$(skopeo inspect --raw --tls-verify=false $(CHART_REF):copy | sha256sum | cut -d' ' -f1); \
+	[ "$$a" = "$$b" ] || { echo "[FAIL] chart copy changed the digest"; exit 1; }; \
+	echo "[OK] skopeo copies the Helm chart artifact unchanged, $$a"
+	@echo "FINDING: skopeo cannot encrypt a Helm chart; only image layer media types encrypt:"
+	@if skopeo copy -q $(TLS) --encryption-key jwe:$(KEYS)/enc.pub \
+		$(CHART_REF):0.1.0 $(CHART_REF):enc 2>$(BUILD)/chart-enc.err; then \
+		echo "[FAIL] the Helm chart was encrypted"; exit 1; fi
+	@grep -q 'no counterpart for mediatype: \\"$(CHART_LAYER)' $(BUILD)/chart-enc.err || \
+		{ echo "[FAIL] unexpected error: $$(cat $(BUILD)/chart-enc.err)"; exit 1; }
+	@if skopeo inspect --raw --tls-verify=false $(CHART_REF):enc >/dev/null 2>&1; then \
+		echo "[FAIL] an encrypted chart was stored"; exit 1; fi
+	@echo "[OK] chart encryption refused: no counterpart for mediatype $(CHART_LAYER), nothing stored"
+	$(call encrypt,chart-enc,jwe,--encryption-key jwe:$(KEYS)/enc.pub,chart-plain)
+	@echo "FINDING: Helm cannot pull the chart wrapped in an image, so decryption is a separate step:"
+	@d=$$(skopeo inspect --tls-verify=false --format '{{.Digest}}' $(call REF,chart-enc)); \
+	if helm pull oci://$(REGISTRY)/$(REPO)@$$d --plain-http -d $(BUILD) 2>$(BUILD)/chart-pull.err; then \
+		echo "[FAIL] helm pulled the encrypted chart image"; exit 1; fi; \
+	grep -q 'minimum number of descriptors' $(BUILD)/chart-pull.err || \
+		{ echo "[FAIL] unexpected error: $$(cat $(BUILD)/chart-pull.err)"; exit 1; }; \
+	echo "[OK] helm pull of chart-enc refused: not a Helm chart manifest"
+	@rm -rf $(BUILD)/chart-dec
+	@mkdir -p $(BUILD)/chart-dec
+	@skopeo copy -q --src-tls-verify=false --decryption-key $(KEYS)/enc.key \
+		$(call REF,chart-enc) dir:$(BUILD)/chart-dec/image
+	@l=$$(jq -r '.layers[0].digest | sub("sha256:"; "")' $(BUILD)/chart-dec/image/manifest.json); \
+	tar -xzf $(BUILD)/chart-dec/image/$$l -C $(BUILD)/chart-dec; \
+	helm template $(BUILD)/chart-dec/chart/poc-chart-0.1.0.tgz | grep -q 'content: poc-chart-content' || \
+		{ echo "[FAIL] decrypted chart does not render"; exit 1; }; \
+	echo "[OK] chart-enc decrypted with skopeo and extracted; helm template renders it"
+	@rm -rf $(BUILD)/chart-dec

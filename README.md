@@ -85,6 +85,7 @@ Linux host with Docker and buildx, nothing run as root. Each directory's
 | cosign | 3.1.3 or later |
 | kind | 0.32.0, node image Kubernetes 1.36.1, containerd 2.3.1 |
 | go | 1.26 or later, for `crypto/hpke` |
+| helm | 4.2 tested; OCI registry support needs 3.8 or later |
 | kubectl, gcc, git, jq, openssl, curl | current |
 | qemu-system-x86, qemu-utils, cloud-image-utils | Ubuntu 24.04 packages, plus read-write `/dev/kvm` |
 
@@ -109,8 +110,8 @@ make test           # everything below, in order, about eight minutes from clean
 # pair, a KMS keyprovider, a post-quantum keyprovider, two and 100
 # recipients and the manifest size limit, a decrypt round trip that restores
 # the exact plaintext layers, wrong and missing keys, per-layer encryption,
-# and that oci-archive keeps the digest while docker-archive refuses
-# encrypted images.
+# that oci-archive keeps the digest while docker-archive refuses encrypted
+# images, and that a Helm chart cannot be encrypted as an OCI artifact.
 make -C encrypt test
 
 # sign: Cosign with a private PKI, no cluster, under a minute.
@@ -167,6 +168,13 @@ make clean          # deletes the cluster, VM, registry, keys/ and build/
    is tested both ways: all layers encrypted, and only the product layer, with
    the base layer left as the identical public alpine blob. Both decrypt and
    run with the key; without it, the partly encrypted image fails to pull.
+1. Only container images encrypt. skopeo copies a Helm chart stored as an
+   OCI artifact unchanged, but refuses to encrypt it: ocicrypt encryption is
+   limited to image layer media types, and SBOMs or other artifacts with
+   their own media types follow the same rule. Wrapped as the layer of a
+   scratch image the chart encrypts and decrypts, but Helm only pulls its own
+   media types, so the operator decrypts and extracts the chart with skopeo
+   before `helm install`.
 1. Encryption is not deterministic: each run draws a new layer key and gives a
    new digest. Encrypt once, then sign.
 1. `oci-archive` transport keeps the manifest digest, so signatures survive a
@@ -231,6 +239,8 @@ the test.
 | Without a usable key the pull error varies: decoder error, or a diff ID mismatch on an empty stream (`sha256:e3b0c442...`) | `k8s` `decrypt-tests` |
 | The recipient count of every layer is readable from the manifest without any key | `encrypt` `many-recipients` |
 | Past 4 MiB, here 450 recipients on ten layers, `registry:3` refuses the manifest: `manifest invalid`, `http: request body too large` in the registry log | `encrypt` `many-recipients` |
+| skopeo refuses to encrypt a Helm chart artifact: `encryption specified but no counterpart for mediatype: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"`; nothing is stored | `encrypt` `artifacts` |
+| Helm cannot pull a chart wrapped in an encrypted image layer: `manifest does not contain minimum number of descriptors`; decryption is a separate operator step | `encrypt` `artifacts` |
 | skopeo cannot add a recipient to an encrypted image: `--encryption-key and --decryption-key cannot be specified together` | `sign` `rewrap-invalidates` |
 | `pkcs7` decryption needs the recipient certificate next to the private key | `crio` `pkcs7-without-cert`; the certificate is installed with the key everywhere |
 | Kyverno 1.19.1 does not see Sigstore bundle signatures that `cosign verify` accepts; bundle-only images are denied with `no signatures found` | `k8s` `kyverno-tests` |
@@ -294,7 +304,7 @@ authority in signing.
 
 | Directory | Content |
 | -- | -- |
-| `encrypt/` | Encrypt, assert, decrypt round trip, negative cases, transport, per-layer encryption of `app/`, many recipients on the ten-layer `layers/` |
+| `encrypt/` | Encrypt, assert, decrypt round trip, negative cases, transport, per-layer encryption of `app/`, many recipients on the ten-layer `layers/`, the Helm chart in `chart/` |
 | `sign/` | Legacy and bundle Cosign signatures over encrypted digests, re-wrap |
 | `k8s/` | kind cluster with decrypting containerd nodes, Kyverno admission; `hsm/` derives the node image with SoftHSM2 |
 | `keyprovider/` | Keyprovider command, Go standard library only: `kms` mode with a key directory standing in for the KMS, `pq` mode with X-Wing HPKE, and `keygen` |
