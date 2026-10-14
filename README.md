@@ -16,9 +16,10 @@ Yes, with conditions:
 1. Kyverno admits signed encrypted images and denies unsigned ones, without
    ever holding the decryption key.
 1. Nodes decrypt at pull, using only the container runtime and a key file:
-   containerd with upstream `ctd-decoder`, or CRI-O. On containerd the key
-   can instead stay in an HSM, through PKCS#11, and on both runtimes a
-   keyprovider command can fetch it from a KMS or unwrap it post-quantum.
+   containerd with upstream `ctd-decoder`, or CRI-O. The key can instead
+   stay in an HSM, through PKCS#11, on containerd and on dynamically linked
+   CRI-O 1.37 or later, and on both runtimes a keyprovider command can fetch
+   it from a KMS or unwrap it post-quantum.
 1. The conditions: containerd needs one configuration change, CRI-O only
    decrypts images referenced by tag, and admission works only with the legacy
    Cosign signature format, which Cosign v4 removes. Details in
@@ -51,9 +52,9 @@ make test
 
 The first run checks for the tools it needs and stops with the install command
 for the first one missing; see [Requirements](#requirements). It then downloads
-about 750 MB, builds a local registry, a nine-node kind cluster and an Ubuntu
-VM with CRI-O, and runs every test. Expect about eight minutes from clean and
-four minutes on later runs.
+about 1.4 GB, builds a local registry, a nine-node kind cluster, an Ubuntu VM
+with CRI-O and an Arch Linux VM with its CRI-O package, and runs every test.
+Expect about ten minutes from clean and four minutes on later runs.
 
 Each check prints one line:
 
@@ -91,8 +92,9 @@ Linux host with Docker and buildx, nothing run as root. Each directory's
 
 The kind cluster needs `fs.inotify.max_user_instances` of at least 512;
 `k8s` `check-tools` prints the `sysctl` command when it is lower. Ports
-`127.0.0.1:5010` (registry) and `127.0.0.1:2210` (VM SSH) must be free, and
-the VM needs network access to `pkgs.k8s.io`.
+`127.0.0.1:5010` (registry), `127.0.0.1:2210` and `127.0.0.1:2211` (VM SSH)
+must be free. The Ubuntu VM needs network access to `pkgs.k8s.io`, the Arch
+Linux VM to `archive.archlinux.org`.
 
 ## Running parts
 
@@ -103,7 +105,7 @@ when it already exists. Every target is idempotent; a second run re-uses the
 encrypted images, signatures, cluster, VM and Kyverno install.
 
 ```bash
-make test           # everything below, in order, about eight minutes from clean
+make test           # everything below, in order, about ten minutes from clean
 
 # encrypt: skopeo and ocicrypt only, no cluster, about a minute from clean.
 # Shows encryption for jwe, pkcs7, pkcs11, jwe plus pkcs11 of the same key
@@ -134,7 +136,9 @@ make -C k8s test
 # crio: Ubuntu VM with CRI-O, a kubeadm cluster and Kyverno, under three
 # minutes. Shows CRI-O decryption with key files and its limits: no digest
 # references, no signature reading, no PKCS#11 in the release binary, and
-# Kyverno's digest rewrite breaking it; both keyprovider modes work.
+# Kyverno's digest rewrite breaking it; both keyprovider modes work. A second
+# VM runs the same CRI-O version from the Arch Linux package, dynamically
+# linked, and decrypts with the key in a SoftHSM2 token.
 make -C crio test
 
 # Single cases inside a directory, for example:
@@ -145,9 +149,10 @@ make -C k8s pq-tests            # post-quantum keyprovider cases only
 make -C k8s kyverno-tests       # admission cases only
 make -C crio runtime-tests      # CRI-O through crictl only
 make -C crio admission-tests    # Kyverno on CRI-O only
+make -C crio distro-tests       # PKCS#11 on the Arch Linux CRI-O package only
 
 make lint           # shellcheck and markdownlint
-make clean          # deletes the cluster, VM, registry, keys/ and build/
+make clean          # deletes the cluster, VMs, registry, keys/ and build/
 ```
 
 `make -C <dir>` without a target lists the targets of that directory.
@@ -205,6 +210,8 @@ make clean          # deletes the cluster, VM, registry, keys/ and build/
    and HSM nodes alike, while a `jwe`-only image does not run on the HSM
    node. This needs a cgo build of `ctd-decoder`, and `OCICRYPT_CONFIG`
    pointing at the module allow-list in the containerd environment.
+   On CRI-O the same works with a dynamically linked build, here the Arch
+   Linux package; the static release binary cannot load the module.
    SoftHSM2 2.6 unwraps RSA-OAEP only with SHA-1, so the POC encrypts with
    `OCICRYPT_OAEP_HASHALG=sha1`; the hash is recorded in the image, so nodes
    need no such setting, and a real HSM keeps the SHA-256 default.
@@ -267,7 +274,8 @@ the test.
 | ocicrypt hands a keyprovider every private key file in the node key directory (`privkeys`), so a KMS provider receives the node's local keys on every unwrap | `k8s` `provider-tests` |
 | A classical recipient next to a post-quantum one voids the post-quantum protection: every recipient wraps the same layer key, so `enc.key` alone decrypts a `jwe` plus `pq` image, without any provider | `encrypt` `encrypt-pq` |
 | A private key ocicrypt does not know, here an X-Wing key, in the node key directory breaks all decryption on the node: `Unknown decryption key type`. Post-quantum keys cannot use the standard key file delivery path | `k8s` `pq-tests`, `crio` |
-| The CRI-O release binary is statically linked and cannot load a PKCS#11 module: `Please check module path`. A dynamically linked skopeo in the same VM, with the same key file and configuration, decrypts; that comparison was checked by hand | `crio` |
+| The CRI-O release binary is statically linked and cannot load a PKCS#11 module: `Please check module path`. The Arch Linux package of the same version, dynamically linked, decrypts with the same key file and configuration | `crio` `runtime-tests`, `distro-tests` |
+| CRI-O before 1.37 cannot use a PKCS#11 key file at all, however it is linked: ocicrypt before 1.3.1 sorts it as a plain private key, so the PKCS#11 unwrapper is never tried and the pull fails with `missing private key`. Fedora 44 packages CRI-O 1.32.0 | Checked by hand on Fedora 44, not a test; ocicrypt [#139](https://github.com/containers/ocicrypt/pull/139) |
 | The legacy signature format verifies ECDSA only with SHA-256: a P-384 leaf fails with `invalid signature when validating ASN.1 encoded signature`. The leaf is P-256 | Observed while building the POC, not a test; recorded in `scripts/genkeys.sh` |
 
 ### Kyverno and Sigstore bundles
@@ -321,7 +329,7 @@ authority in signing.
 | `sign/` | Legacy and bundle Cosign signatures over encrypted digests, re-wrap, a release as one OCI layout |
 | `k8s/` | kind cluster with decrypting containerd nodes, Kyverno admission; `hsm/` derives the node image with SoftHSM2 |
 | `keyprovider/` | Keyprovider command, Go standard library only: `kms` mode with a key directory standing in for the KMS, `pq` mode with X-Wing HPKE, and `keygen` |
-| `crio/` | Ubuntu 24.04 QEMU VM with CRI-O and a single-node kubeadm cluster with Kyverno |
+| `crio/` | Ubuntu 24.04 QEMU VM with CRI-O and a single-node kubeadm cluster with Kyverno; an Arch Linux VM with the distribution's CRI-O package |
 | `scripts/` | Key generation, encryption assertion, Kyverno policy |
 
 Workers in the kind cluster, selected by the `poc-key` node label:
@@ -337,8 +345,8 @@ Workers in the kind cluster, selected by the `poc-key` node label:
 | `hsm` | `pkcs11:` URI, key in a SoftHSM2 token | Decryption through PKCS#11, no key file |
 | `provider` | none; keyprovider command, KMS key and X-Wing private key | Decryption through a keyprovider, no key file |
 
-The CRI-O VM runs with QEMU user networking, so it needs no root on the host;
-inside it the registry is `10.0.2.2:5010`. Runtime cases drive CRI-O with
+The CRI-O VMs run with QEMU user networking, so they need no root on the
+host; inside them the registry is `10.0.2.2:5010`. Runtime cases drive CRI-O with
 `crictl`, the CRI `PullImage` path the kubelet uses. Admission cases run on a
 single-node kubeadm cluster (Kubernetes 1.37.1) on the same CRI-O, with the
 same pinned Kyverno release as the kind cluster.
@@ -351,4 +359,6 @@ Pinned components: `registry:3.1.2`, `alpine:3.22` by digest, imgcrypt
 `ctd-decoder` v2.0.3 built from source with cgo, Kyverno v1.19.1 release
 manifest by checksum, Ubuntu 24.04 cloud image 20260926 and the CRI-O v1.37.2
 release bundle by checksum, SoftHSM2 2.6.1-3 (Debian) on the `hsm` node and
-2.6.1-2.2ubuntu3 in the VM by package version.
+2.6.1-2.2ubuntu3 in the VM by package version, the Arch Linux cloud image
+20261001.604814 by checksum with packages from the Arch Linux Archive snapshot
+of 2026-10-13: `cri-o` 1.37.2-1, `crictl` 1.37.0-1, `softhsm` 2.7.0-1.

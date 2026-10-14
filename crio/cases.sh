@@ -3,13 +3,16 @@
 # Every case sets the key directory and the signature attachment config it
 # needs and removes all images first, so cases are independent and repeatable.
 #
-# usage: cases.sh <registry/repo> <enc-jwe digest> <base layer ID>
+# usage: cases.sh <registry/repo> <enc-jwe digest> <base layer ID> [release|distro]
+#   release  the CRI-O release bundle, every case
+#   distro   a distribution package of CRI-O, the PKCS#11 cases only
 
 set -u
 
 R="${1:?registry/repo}"
 JWE_DIGEST="${2:?enc-jwe digest}"
 LAYER="${3:?base layer ID}"
+MODE="${4:-release}"
 KEYS=/etc/crio/keys
 SIGSTORE=/etc/containers/registries.d/50-poc.yaml
 fail=0
@@ -92,7 +95,31 @@ EOF
     fi
 }
 
+# The SoftHSM2 token holding enc.key, created once.
+hsm_token() {
+    sudo softhsm2-util --show-slots 2>/dev/null | grep -q 'Label: *poc *$' && return 0
+    if ! { sudo softhsm2-util --init-token --free --label poc --pin 1234 --so-pin 1234 >/dev/null &&
+        sudo softhsm2-util --import /tmp/poc-keys/enc.key --token poc --label enc --id 01 \
+            --pin 1234 >/dev/null; }; then
+        sudo softhsm2-util --delete-token --token poc >/dev/null 2>&1
+        echo "[FAIL] SoftHSM2 token"
+        exit 1
+    fi
+}
+
 NOKEY='missing private key|none of the private keys could be used'
+
+if [[ "${MODE}" == distro ]]; then
+    hsm_token
+    echo "FINDING: the distribution's dynamically linked CRI-O, the same version as"
+    echo "         the release binary, decrypts with the key in the HSM, no key file:"
+    keys enc.yaml
+    expect pkcs11-with-token "${R}:enc-pkcs11" ok
+    expect dual-with-token "${R}:enc-dual" ok
+    expect jwe-with-token-only "${R}:enc-jwe" fail "${NOKEY}"
+    clear_images
+    exit "${fail}"
+fi
 
 attachments off
 keys enc.key
@@ -149,16 +176,7 @@ else
     fail=1
 fi
 
-# The SoftHSM2 token holding enc.key, created once.
-if ! sudo softhsm2-util --show-slots 2>/dev/null | grep -q 'Label: *poc *$'; then
-    if ! { sudo softhsm2-util --init-token --free --label poc --pin 1234 --so-pin 1234 >/dev/null &&
-        sudo softhsm2-util --import /tmp/poc-keys/enc.key --token poc --label enc --id 01 \
-            --pin 1234 >/dev/null; }; then
-        sudo softhsm2-util --delete-token --token poc >/dev/null 2>&1
-        echo "[FAIL] SoftHSM2 token"
-        exit 1
-    fi
-fi
+hsm_token
 
 echo "FINDING: the static CRI-O release binary cannot load a PKCS#11 module:"
 keys enc.yaml

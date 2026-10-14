@@ -34,5 +34,6 @@ POC does and what it found.
 | kind cluster `encryption-poc` | Control plane plus eight workers |
 | image `encryption-poc-node-hsm` | Local kind node image with SoftHSM2, for the `hsm` worker |
 | QEMU VM `crio-poc` | CRI-O node with a kubeadm cluster and Kyverno, disk and state in `build/crio`, SSH on `127.0.0.1:2210` |
+| QEMU VM `crio-arch-poc` | Arch Linux CRI-O package node for the PKCS#11 case, disk and state in `build/crio-arch`, SSH on `127.0.0.1:2211` |
 
 `make clean` removes all of it.
