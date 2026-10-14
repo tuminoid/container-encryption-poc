@@ -52,8 +52,8 @@ make test
 The first run checks for the tools it needs and stops with the install command
 for the first one missing; see [Requirements](#requirements). It then downloads
 about 750 MB, builds a local registry, a nine-node kind cluster and an Ubuntu
-VM with CRI-O, and runs every test. Expect about five minutes from clean and
-two minutes on later runs.
+VM with CRI-O, and runs every test. Expect about eight minutes from clean and
+four minutes on later runs.
 
 Each check prints one line:
 
@@ -102,15 +102,15 @@ when it already exists. Every target is idempotent; a second run re-uses the
 encrypted images, signatures, cluster, VM and Kyverno install.
 
 ```bash
-make test           # everything below, in order, about five minutes from clean
+make test           # everything below, in order, about eight minutes from clean
 
-# encrypt: skopeo and ocicrypt only, no cluster, under a minute.
+# encrypt: skopeo and ocicrypt only, no cluster, about a minute from clean.
 # Shows encryption for jwe, pkcs7, pkcs11, jwe plus pkcs11 of the same key
-# pair, a KMS keyprovider, a post-quantum keyprovider, and two recipients,
-# a decrypt round trip
-# that restores the exact plaintext layers, wrong and missing keys, per-layer
-# encryption, and that oci-archive keeps the digest while docker-archive
-# refuses encrypted images.
+# pair, a KMS keyprovider, a post-quantum keyprovider, two and 100
+# recipients and the manifest size limit, a decrypt round trip that restores
+# the exact plaintext layers, wrong and missing keys, per-layer encryption,
+# and that oci-archive keeps the digest while docker-archive refuses
+# encrypted images.
 make -C encrypt test
 
 # sign: Cosign with a private PKI, no cluster, under a minute.
@@ -156,6 +156,13 @@ make clean          # deletes the cluster, VM, registry, keys/ and build/
    recipients and for multiple recipients. skopeo does not warn when it leaves
    an image unencrypted, so every encrypt is followed by
    `scripts/assert-encrypted.sh`.
+1. Recipients scale with the manifest: every layer carries a wrapped key per
+   recipient, under 1 KB each with RSA keys. A ten-layer image with 100
+   recipients, the matching key last, decrypts on both runtimes, and takes
+   about twice as long to decrypt as with one recipient, since every
+   recipient before the matching one is tried. At about 4 MiB, roughly 430
+   recipients on ten layers, `registry:3` refuses the manifest. The number of
+   recipients is readable from the annotations by anyone holding the image.
 1. `--encrypt-layer` encrypts selected layers only. The `app` product image
    is tested both ways: all layers encrypted, and only the product layer, with
    the base layer left as the identical public alpine blob. Both decrypt and
@@ -222,6 +229,8 @@ the test.
 | A cached, decrypted image keeps running after the key is removed from the node | `k8s` `cached-image` |
 | Unpacked layers are plaintext in the node snapshotter | `k8s` `plaintext-at-rest` |
 | Without a usable key the pull error varies: decoder error, or a diff ID mismatch on an empty stream (`sha256:e3b0c442...`) | `k8s` `decrypt-tests` |
+| The recipient count of every layer is readable from the manifest without any key | `encrypt` `many-recipients` |
+| Past 4 MiB, here 450 recipients on ten layers, `registry:3` refuses the manifest: `manifest invalid`, `http: request body too large` in the registry log | `encrypt` `many-recipients` |
 | skopeo cannot add a recipient to an encrypted image: `--encryption-key and --decryption-key cannot be specified together` | `sign` `rewrap-invalidates` |
 | `pkcs7` decryption needs the recipient certificate next to the private key | `crio` `pkcs7-without-cert`; the certificate is installed with the key everywhere |
 | Kyverno 1.19.1 does not see Sigstore bundle signatures that `cosign verify` accepts; bundle-only images are denied with `no signatures found` | `k8s` `kyverno-tests` |
@@ -285,7 +294,7 @@ authority in signing.
 
 | Directory | Content |
 | -- | -- |
-| `encrypt/` | Encrypt, assert, decrypt round trip, negative cases, transport, per-layer encryption of `app/` |
+| `encrypt/` | Encrypt, assert, decrypt round trip, negative cases, transport, per-layer encryption of `app/`, many recipients on the ten-layer `layers/` |
 | `sign/` | Legacy and bundle Cosign signatures over encrypted digests, re-wrap |
 | `k8s/` | kind cluster with decrypting containerd nodes, Kyverno admission; `hsm/` derives the node image with SoftHSM2 |
 | `keyprovider/` | Keyprovider command, Go standard library only: `kms` mode with a key directory standing in for the KMS, `pq` mode with X-Wing HPKE, and `keygen` |

@@ -97,6 +97,7 @@ NOKEY='missing private key|none of the private keys could be used'
 attachments off
 keys enc.key
 expect jwe-with-key "${R}:enc-jwe" ok
+expect many-100-key-last "${R}:enc-many-100" ok
 keys enc.key enc.crt
 expect pkcs7-with-key-and-cert "${R}:enc-pkcs7" ok
 keys enc.key

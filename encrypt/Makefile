@@ -5,13 +5,13 @@ include ../common.mk
 
 .PHONY: all check-tools setup test encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 \
 	encrypt-dual encrypt-provider encrypt-pq multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
-	app-plain encrypt-layers
+	app-plain encrypt-layers layers-plain many-keys many-recipients
 
 all:
 	@echo "targets: test setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual"
 	@echo "         encrypt-provider encrypt-pq multi-recipient decrypt"
 	@echo "         decrypt-expect-fail transport transport-docker-archive"
-	@echo "         app-plain encrypt-layers"
+	@echo "         app-plain encrypt-layers layers-plain many-keys many-recipients"
 
 # pkcs11 recipients are compiled out of skopeo builds without cgo.
 check-tools: check-base
@@ -26,7 +26,8 @@ setup: check-tools keys plain
 
 test: setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-provider encrypt-pq \
 	multi-recipient decrypt \
-	decrypt-expect-fail transport transport-docker-archive encrypt-layers
+	decrypt-expect-fail transport transport-docker-archive encrypt-layers \
+	many-recipients
 	@echo "[OK] encrypt: all tests passed"
 
 encrypt-jwe: setup
@@ -211,3 +212,63 @@ encrypt-layers: app-plain
 		[ "$$have" = "$$want" ] || { echo "[FAIL] dec-$$t differs from app-plain"; exit 1; }; \
 		echo "[OK] $$t decrypts to the product image layers"; \
 	done
+
+# Ten-layer image for the many-recipient cases, built and pushed once.
+layers-plain: setup
+	@skopeo inspect --tls-verify=false $(call REF,layers-plain) >/dev/null 2>&1 || { \
+		docker build -q --provenance=false --sbom=false -t $(REGISTRY)/$(REPO):layers-plain layers >/dev/null; \
+		docker push -q $(REGISTRY)/$(REPO):layers-plain >/dev/null; \
+		echo "OK: ten-layer image at $(REGISTRY)/$(REPO):layers-plain"; }
+
+# 99 further RSA 3072 public keys, standing in for other recipients.
+MANY := $(KEYS)/many
+many-keys: keys
+	@[ "$$(ls $(MANY)/*.pub 2>/dev/null | wc -l)" = 99 ] || { \
+		mkdir -p -m 700 $(MANY); \
+		for i in $$(seq -w 1 99); do [ -f $(MANY)/r$$i.pub ] || { \
+			openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out $(MANY)/r$$i.key 2>/dev/null; \
+			openssl pkey -in $(MANY)/r$$i.key -pubout -out $(MANY)/r$$i.pub; }; done; \
+		echo "OK: 99 recipient keys in $(MANY)"; }
+
+# enc-many-1: one recipient. enc-many-100: 99 other recipients and enc.pub
+# last, the worst case for unwrapping, which tries recipients in order.
+# Past the 4 MiB manifest limit the push fails and nothing is stored.
+MANY_KEYS = $(foreach k,$(sort $(wildcard $(MANY)/*.pub)),--encryption-key jwe:$(k)) --encryption-key jwe:$(KEYS)/enc.pub
+many-recipients: layers-plain many-keys
+	$(call encrypt,enc-many-1,jwe,--encryption-key jwe:$(KEYS)/enc.pub,layers-plain)
+	$(call encrypt,enc-many-100,jwe,$(MANY_KEYS),layers-plain)
+	@echo "FINDING: the recipient count of every layer is readable without any key:"
+	@m=$$(skopeo inspect --raw --tls-verify=false $(call REF,enc-many-100)); \
+	n=$$(jq -r '[.layers[].annotations["org.opencontainers.image.enc.keys.jwe"] | @base64d | fromjson | .recipients | length] | unique | join(",")' <<<"$$m"); \
+	[ "$$n" = 100 ] || { echo "[FAIL] enc-many-100: recipient counts $$n"; exit 1; }; \
+	one=$$(skopeo inspect --raw --tls-verify=false $(call REF,enc-many-1) | wc -c); \
+	all=$$(wc -c <<<"$$m"); layers=$$(jq '.layers | length' <<<"$$m"); \
+	echo "[OK] enc-many-100: 100 recipients on each of $$layers layers, manifest $$all bytes," \
+		"$$(( (all - one) / 99 / layers )) bytes per recipient and layer"
+	@want=$$(skopeo inspect --config --tls-verify=false $(call REF,layers-plain) | jq -c .rootfs.diff_ids); \
+	for t in enc-many-1 enc-many-100; do \
+		s=$$(date +%s%N); \
+		skopeo copy -q $(TLS) --decryption-key $(KEYS)/enc.key $(call REF,$$t) $(call REF,dec-$$t); \
+		ms=$$(( ($$(date +%s%N) - s) / 1000000 )); \
+		have=$$(skopeo inspect --config --tls-verify=false $(call REF,dec-$$t) | jq -c .rootfs.diff_ids); \
+		[ "$$have" = "$$want" ] || { echo "[FAIL] dec-$$t differs from layers-plain"; exit 1; }; \
+		echo "[OK] $$t decrypts, $$ms ms (measured, not asserted)"; \
+	done
+	@echo "FINDING: past the 4 MiB manifest limit, registry:3 refuses the push:"
+	@mkdir -p $(BUILD)
+	@rm -rf $(BUILD)/many-over
+	@skopeo copy -q --src-tls-verify=false $$(for i in $$(seq 450); do echo --encryption-key jwe:$(KEYS)/enc.pub; done) \
+		$(call REF,layers-plain) oci:$(BUILD)/many-over:over
+	@size=$$(skopeo inspect --raw oci:$(BUILD)/many-over:over | wc -c); \
+	[ "$$size" -gt 4194304 ] || { echo "[FAIL] enc-many-over manifest only $$size bytes"; exit 1; }; \
+	since=$$(date -u +%Y-%m-%dT%H:%M:%SZ); \
+	if skopeo copy -q --dest-tls-verify=false oci:$(BUILD)/many-over:over $(call REF,enc-many-over) \
+		2>$(BUILD)/many-over.err; then echo "[FAIL] a manifest over 4 MiB was accepted"; exit 1; fi; \
+	grep -q 'manifest invalid' $(BUILD)/many-over.err || \
+		{ echo "[FAIL] unexpected error: $$(cat $(BUILD)/many-over.err)"; exit 1; }; \
+	docker logs --since "$$since" $(REGISTRY_NAME) 2>&1 | grep -q 'request body too large' || \
+		{ echo "[FAIL] registry log does not show the body size limit"; exit 1; }; \
+	if skopeo inspect --raw --tls-verify=false $(call REF,enc-many-over) >/dev/null 2>&1; then \
+		echo "[FAIL] enc-many-over was stored"; exit 1; fi; \
+	echo "[OK] 450 recipients on 10 layers, manifest $$size bytes: push refused, request body too large"
+	@rm -rf $(BUILD)/many-over

@@ -69,7 +69,7 @@ check-tools: check-base
 
 images:
 	$(MAKE) -C ../encrypt encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual \
-		encrypt-provider encrypt-pq encrypt-layers
+		encrypt-provider encrypt-pq encrypt-layers many-recipients
 
 $(CTD_DECODER):
 	@mkdir -p $(BUILD)
@@ -222,6 +222,9 @@ decrypt-tests: setup
 	@$(EXPECT) app-all-on-right $(call IMG,app-enc-all) right running
 	@$(call clear,right)
 	@$(EXPECT) app-top-on-right $(call IMG,app-enc-top) right running
+	@echo "Ten layers, 100 recipients, the node's key last:"
+	@$(call clear,right)
+	@$(EXPECT) many-100-on-right $(call IMG,enc-many-100) right running
 	@$(call clear,none)
 	@$(EXPECT) app-top-on-none $(call IMG,app-enc-top) none pullfail $(NOKEY_ERR)
 	@echo "FINDING: a node without the key runs the encrypted image when it already"

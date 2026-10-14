@@ -94,7 +94,8 @@ provision: files $(VM_DIR)/crio.tar.gz $(PROVIDER)
 
 images:
 	$(MAKE) -C ../sign sign-legacy sign-bundle
-	$(MAKE) -C ../encrypt encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-provider encrypt-pq
+	$(MAKE) -C ../encrypt encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-provider encrypt-pq \
+		many-recipients
 
 # Single-node kubeadm cluster on the VM's CRI-O, created once. The bridge CNI
 # shipped in the CRI-O bundle provides pod networking.
