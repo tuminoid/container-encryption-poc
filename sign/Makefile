@@ -29,11 +29,12 @@ LEGACY_VERIFY := --new-bundle-format=false --certificate-chain=$(SIGN)/chain.pem
 BUNDLE_VERIFY := --allow-certificate-chain --trusted-root=$(SIGN)/trusted-root.json $(IDENTITY)
 
 .PHONY: all check-tools setup sign-legacy verify-legacy sign-bundle \
-	verify-bundle verify-expect-fail unsigned-image rewrap-invalidates test
+	verify-bundle verify-expect-fail unsigned-image rewrap-invalidates layout-images \
+	layout test
 
 all:
 	@echo "targets: test setup sign-legacy verify-legacy sign-bundle verify-bundle"
-	@echo "         verify-expect-fail rewrap-invalidates"
+	@echo "         verify-expect-fail rewrap-invalidates layout"
 
 check-tools: check-base
 	$(call require,$(COSIGN),go install github.com/sigstore/cosign/v3/cmd/cosign@v$(COSIGN_MIN))
@@ -138,5 +139,68 @@ rewrap-invalidates: sign-legacy
 		echo "[FAIL] re-encrypted image verified without re-signing"; exit 1; fi; \
 	echo "[OK] new recipients: new layer blobs, digest $$a -> $$b, old signature does not apply"
 
-test: verify-legacy verify-bundle verify-expect-fail rewrap-invalidates
+layout-images:
+	$(MAKE) -C ../encrypt encrypt-layers
+
+# Disconnected hand-off of a release: several encrypted images and both
+# signatures in one OCI layout, archived with tar and loaded into
+# another repository, as a site would: skopeo reads each image from the tar
+# by name, while writing to an oci-archive replaces it. The registry has no referrers API, so
+# Cosign stores the bundle under the referrers tag sha256-<digest> and both
+# signatures copy as tags. skopeo warns about the compression of encrypted
+# blobs; the warnings go to layout.err.
+LAYOUT := $(BUILD)/layout
+SITE := $(REGISTRY)/site/$(REPO)
+LAYOUT_IMAGES := enc-jwe enc-bundle app-enc-all app-enc-top
+LAYOUT_TAGS = $(LAYOUT_IMAGES) sha256-$(subst sha256:,,$(call digest,enc-jwe)).sig \
+	sha256-$(subst sha256:,,$(call digest,enc-bundle))
+LAYOUT_COPY := skopeo copy -q --multi-arch all --src-tls-verify=false --dest-tls-verify=false
+
+layout: sign-legacy sign-bundle layout-images
+	@rm -rf $(LAYOUT)
+	@mkdir -p $(LAYOUT)
+	@echo "FINDING: every copy to an oci-archive destination replaces the archive:"
+	@for t in enc-jwe app-enc-all; do \
+		$(LAYOUT_COPY) $(call REF,$$t) oci-archive:$(LAYOUT)/two.tar:$$t 2>>$(LAYOUT)/layout.err || { cat $(LAYOUT)/layout.err; exit 1; }; done
+	@n=$$(tar -xOf $(LAYOUT)/two.tar index.json | jq -r '[.manifests[].annotations["org.opencontainers.image.ref.name"]] | join(",")'); \
+	[ "$$n" = app-enc-all ] || { echo "[FAIL] oci-archive holds $$n"; exit 1; }; \
+	echo "[OK] oci-archive after two writes holds only app-enc-all"
+	@for t in $(LAYOUT_TAGS); do \
+		$(LAYOUT_COPY) $(call REF,$$t) oci:$(LAYOUT)/release:$$t 2>>$(LAYOUT)/layout.err || { cat $(LAYOUT)/layout.err; exit 1; }; done
+	@tar -C $(LAYOUT)/release -cf $(LAYOUT)/release.tar .
+	@for t in $(LAYOUT_TAGS); do \
+		$(LAYOUT_COPY) oci-archive:$(LAYOUT)/release.tar:$$t docker://$(SITE):$$t 2>>$(LAYOUT)/layout.err || { cat $(LAYOUT)/layout.err; exit 1; }; done
+	@for t in $(LAYOUT_IMAGES); do \
+		a=$$(skopeo inspect --tls-verify=false --format '{{.Digest}}' $(call REF,$$t)); \
+		b=$$(skopeo inspect --tls-verify=false --format '{{.Digest}}' docker://$(SITE):$$t); \
+		[ -n "$$a" ] && [ "$$a" = "$$b" ] || { echo "[FAIL] $$t digest changed: $$a -> $$b"; exit 1; }; \
+	done
+	@echo "[OK] $(words $(LAYOUT_IMAGES)) encrypted images and 2 signatures in one layout, loaded from the tar: digests kept"
+	@$(COSIGN) verify $(LEGACY_VERIFY) $(SITE)@$(call digest,enc-jwe) >/dev/null 2>$(SIGN)/verify.log || \
+		{ cat $(SIGN)/verify.log; exit 1; }
+	@$(COSIGN) verify $(BUNDLE_VERIFY) $(SITE)@$(call digest,enc-bundle) >/dev/null 2>$(SIGN)/verify.log || \
+		{ cat $(SIGN)/verify.log; exit 1; }
+	@echo "[OK] restored copies verify, legacy and bundle signatures"
+	@for t in $(LAYOUT_IMAGES); do \
+		case $$t in app-*) p=app-plain ;; *) p=plain ;; esac; \
+		$(LAYOUT_COPY) --decryption-key $(KEYS)/enc.key docker://$(SITE):$$t \
+			docker://$(REGISTRY)/site/dec:$$t 2>>$(LAYOUT)/layout.err || { cat $(LAYOUT)/layout.err; exit 1; }; \
+		have=$$(skopeo inspect --raw --tls-verify=false docker://$(REGISTRY)/site/dec:$$t | jq -c '[.layers[].digest]'); \
+		want=$$(skopeo inspect --raw --tls-verify=false $(call REF,$$p) | jq -c '[.layers[].digest]'); \
+		[ "$$have" = "$$want" ] || { echo "[FAIL] $$t decrypts to other blobs than $$p"; exit 1; }; \
+	done
+	@echo "[OK] every restored image decrypts to the exact plaintext layer blobs"
+	@echo "FINDING: each encrypted copy of a layer is a blob of its own, and the config names its plaintext:"
+	@base=$$(skopeo inspect --config --tls-verify=false $(call REF,plain) | jq -r '.rootfs.diff_ids[0]'); \
+	n=$$(for t in $(LAYOUT_IMAGES); do \
+		paste <(skopeo inspect --config oci:$(LAYOUT)/release:$$t | jq -r '.rootfs.diff_ids[]') \
+			<(skopeo inspect --raw oci:$(LAYOUT)/release:$$t | jq -r '.layers[].digest'); \
+		done | awk -v b="$$base" '$$1 == b {print $$2}' | sort -u); \
+	pub=$$(skopeo inspect --raw --tls-verify=false $(call REF,plain) | jq -r '.layers[0].digest'); \
+	[ "$$(wc -l <<<"$$n")" = $(words $(LAYOUT_IMAGES)) ] && [ "$$(grep -c "$$pub" <<<"$$n")" = 1 ] || \
+		{ echo "[FAIL] alpine layer blobs: $$n"; exit 1; }; \
+	echo "[OK] the alpine layer is stored $(words $(LAYOUT_IMAGES)) times, encrypted in 3 images and plaintext in" \
+		"app-enc-top; every config names its diff ID $${base:0:19}..."
+
+test: verify-legacy verify-bundle verify-expect-fail rewrap-invalidates layout
 	@echo "[OK] sign: all tests passed"

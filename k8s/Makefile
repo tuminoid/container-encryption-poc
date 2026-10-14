@@ -207,8 +207,9 @@ decrypt-tests: setup
 	@echo "         or a diff ID mismatch on an empty stream (sha256:e3b0c442...):"
 	@$(EXPECT) jwe-on-wrong $(call IMG,enc-jwe) wrong pullfail $(NOKEY_ERR)
 	@$(EXPECT) jwe-on-none $(call IMG,enc-jwe) none pullfail $(NOKEY_ERR)
-	@echo "FINDING: the Transfer Service pull path does not decrypt:"
-	@$(EXPECT) jwe-on-transfer $(call IMG,enc-jwe) transfer pullfail 'UnmarshalAny'
+	@echo "FINDING: the Transfer Service pull path does not decrypt, though the node has"
+	@echo "         the key; the error varies as without a key, or is UnmarshalAny:"
+	@$(EXPECT) jwe-on-transfer $(call IMG,enc-jwe) transfer pullfail 'UnmarshalAny|wrong diff id "sha256:e3b0c442'
 	@echo "FINDING: explicit use_local_image_pull = true (version 3+ config) decrypts:"
 	@$(call clear,local)
 	@$(EXPECT) jwe-on-local $(call IMG,enc-jwe) local running

@@ -116,8 +116,9 @@ make -C encrypt test
 
 # sign: Cosign with a private PKI, no cluster, under a minute.
 # Shows legacy and bundle signatures over the encrypted digest verifying
-# without any decryption key, unsigned images failing, and that changing
-# recipients means re-encrypt and re-sign.
+# without any decryption key, unsigned images failing, that changing
+# recipients means re-encrypt and re-sign, and a release of several encrypted
+# images with their signatures handed off as one OCI layout in a tar.
 make -C sign test
 
 # k8s: kind cluster with nine containerd nodes plus Kyverno, about three
@@ -179,6 +180,16 @@ make clean          # deletes the cluster, VM, registry, keys/ and build/
    new digest. Encrypt once, then sign.
 1. `oci-archive` transport keeps the manifest digest, so signatures survive a
    disconnected hand-off. `docker-archive` refuses encrypted images.
+1. A whole release travels as one OCI layout: four encrypted images and the
+   legacy and bundle signatures, copied as tags into an `oci:` directory and
+   archived with `tar`. skopeo loads each image from the tar by name into
+   another repository with its digest unchanged; both signatures verify there
+   and every image decrypts to the exact plaintext layer blobs. skopeo reads
+   any image from such a tar as `oci-archive:`, but every copy to an
+   `oci-archive:` destination replaces the archive, so the release is
+   assembled in an `oci:` directory. Encrypted
+   layers do not deduplicate: the same alpine layer is a separate blob in each
+   image encrypted with it.
 1. Recipients are fixed at encryption. skopeo cannot add one to an encrypted
    image, so changing recipients means decrypt, re-encrypt with new layer
    blobs and a new digest, and re-sign.
@@ -232,7 +243,7 @@ the test.
 
 | Finding | Where |
 | -- | -- |
-| containerd's Transfer Service pull path, the default since 2.1, does not decrypt: `could not UnmarshalAny() the decrypt data`. Decryption works only on the local pull path. kind falls back to it because it sets `discard_unpacked_layers = true`; elsewhere set `use_local_image_pull = true`, which takes effect only in a version 3 or later config; in a version 2 file it is silently ignored | `k8s` `decrypt-tests`, `transfer` and `local` nodes |
+| containerd's Transfer Service pull path, the default since 2.1, does not decrypt, though the node has the key: `could not UnmarshalAny() the decrypt data`, or, varying between pulls, the empty-stream diff ID mismatch. Decryption works only on the local pull path. kind falls back to it because it sets `discard_unpacked_layers = true`; elsewhere set `use_local_image_pull = true`, which takes effect only in a version 3 or later config; in a version 2 file it is silently ignored | `k8s` `decrypt-tests`, `transfer` and `local` nodes |
 | A node without the key runs an encrypted image when it already has the identical plaintext layers: unpack is skipped by diff ID and no decryption happens | `k8s` `decrypt-tests`, `dedup` node |
 | A cached, decrypted image keeps running after the key is removed from the node | `k8s` `cached-image` |
 | Unpacked layers are plaintext in the node snapshotter | `k8s` `plaintext-at-rest` |
@@ -241,6 +252,8 @@ the test.
 | Past 4 MiB, here 450 recipients on ten layers, `registry:3` refuses the manifest: `manifest invalid`, `http: request body too large` in the registry log | `encrypt` `many-recipients` |
 | skopeo refuses to encrypt a Helm chart artifact: `encryption specified but no counterpart for mediatype: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"`; nothing is stored | `encrypt` `artifacts` |
 | Helm cannot pull a chart wrapped in an encrypted image layer: `manifest does not contain minimum number of descriptors`; decryption is a separate operator step | `encrypt` `artifacts` |
+| Every copy to an `oci-archive:` destination replaces the archive, as documented in `containers-transports(5)`, though skopeo reads any image from a multi-image one. A release of several images is assembled in an `oci:` layout and archived with `tar` | `sign` `layout` |
+| Each encrypted copy of a layer is a blob of its own, and the plaintext image config names its diff ID: the alpine layer is stored four times in a four-image layout, and every config shows it is the public alpine layer, without any key | `sign` `layout` |
 | skopeo cannot add a recipient to an encrypted image: `--encryption-key and --decryption-key cannot be specified together` | `sign` `rewrap-invalidates` |
 | `pkcs7` decryption needs the recipient certificate next to the private key | `crio` `pkcs7-without-cert`; the certificate is installed with the key everywhere |
 | Kyverno 1.19.1 does not see Sigstore bundle signatures that `cosign verify` accepts; bundle-only images are denied with `no signatures found` | `k8s` `kyverno-tests` |
@@ -305,7 +318,7 @@ authority in signing.
 | Directory | Content |
 | -- | -- |
 | `encrypt/` | Encrypt, assert, decrypt round trip, negative cases, transport, per-layer encryption of `app/`, many recipients on the ten-layer `layers/`, the Helm chart in `chart/` |
-| `sign/` | Legacy and bundle Cosign signatures over encrypted digests, re-wrap |
+| `sign/` | Legacy and bundle Cosign signatures over encrypted digests, re-wrap, a release as one OCI layout |
 | `k8s/` | kind cluster with decrypting containerd nodes, Kyverno admission; `hsm/` derives the node image with SoftHSM2 |
 | `keyprovider/` | Keyprovider command, Go standard library only: `kms` mode with a key directory standing in for the KMS, `pq` mode with X-Wing HPKE, and `keygen` |
 | `crio/` | Ubuntu 24.04 QEMU VM with CRI-O and a single-node kubeadm cluster with Kyverno |
