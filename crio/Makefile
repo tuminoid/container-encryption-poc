@@ -58,7 +58,9 @@ $(VM_DIR)/noble.img:
 	echo "$(IMAGE_SHA256)  $@.tmp" | sha256sum -c --quiet
 	mv $@.tmp $@
 
-$(VM_DIR)/crio.tar.gz:
+# Named by version: a version bump downloads and checks the new archive.
+CRIO_TAR := $(VM_DIR)/crio-$(CRIO_VERSION).tar.gz
+$(CRIO_TAR):
 	@mkdir -p $(VM_DIR)
 	curl -sSfL -o $@.tmp $(CRIO_URL)
 	echo "$(CRIO_SHA256)  $@.tmp" | sha256sum -c --quiet
@@ -115,9 +117,9 @@ files: vm
 
 # Installs CRI-O only when the pinned version is not already running.
 # SoftHSM2 stands in for an HSM vendor's PKCS#11 module.
-provision: files $(VM_DIR)/crio.tar.gz $(PROVIDER)
+provision: files $(CRIO_TAR) $(PROVIDER)
 	@if ! $(VM) ssh 'crio --version 2>/dev/null | grep -qx "crio version $(CRIO_VERSION)"'; then \
-		$(VM) scp $(VM_DIR)/crio.tar.gz /tmp/crio.tar.gz; \
+		$(VM) scp $(CRIO_TAR) /tmp/crio.tar.gz; \
 		$(VM) ssh 'set -e; cd /tmp && tar xzf crio.tar.gz && cd cri-o && sudo bash ./install >/dev/null 2>&1'; \
 	fi
 	@$(VM) ssh 'set -e; \
@@ -125,6 +127,8 @@ provision: files $(VM_DIR)/crio.tar.gz $(PROVIDER)
 			sudo apt-get update -qq; \
 			sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq softhsm2=$(SOFTHSM_PKG) >/dev/null 2>&1; fi'
 	$(call crio-config,$(VM))
+	@$(VM) ssh 'crio --version | grep -qx "crio version $(CRIO_VERSION)"' || \
+		{ echo "[FAIL] CRI-O in the VM is not $(CRIO_VERSION)"; exit 1; }
 	@echo "OK: CRI-O $(CRIO_VERSION) running in the VM"
 
 images:
