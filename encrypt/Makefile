@@ -5,13 +5,13 @@
 include ../common.mk
 
 .PHONY: all check-tools setup test encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 \
-	encrypt-dual encrypt-provider encrypt-pq multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
+	encrypt-dual encrypt-next encrypt-provider encrypt-pq multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
 	app-plain encrypt-layers layers-plain many-keys many-recipients \
 	chart-artifact chart-image artifacts rewrap layout
 
 all:
 	@echo "targets: test setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual"
-	@echo "         encrypt-provider encrypt-pq multi-recipient decrypt"
+	@echo "         encrypt-next encrypt-provider encrypt-pq multi-recipient decrypt"
 	@echo "         decrypt-expect-fail transport transport-docker-archive"
 	@echo "         app-plain encrypt-layers layers-plain many-keys many-recipients"
 	@echo "         chart-artifact chart-image artifacts rewrap layout"
@@ -28,7 +28,7 @@ check-tools: check-base
 
 setup: check-tools keys plain
 
-test: setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-provider encrypt-pq \
+test: setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-next encrypt-provider encrypt-pq \
 	multi-recipient decrypt \
 	decrypt-expect-fail transport transport-docker-archive encrypt-layers \
 	many-recipients artifacts rewrap layout
@@ -45,8 +45,8 @@ encrypt-pkcs7: setup
 # its built-in default. SoftHSM2 2.6 only unwraps RSA-OAEP with SHA-1, so the
 # wrap uses SHA-1; a real HSM keeps the SHA-256 default. The hash is recorded
 # in the image, so the node needs no such setting.
-encrypt-pkcs11 encrypt-dual: export OCICRYPT_CONFIG := internal
-encrypt-pkcs11 encrypt-dual: export OCICRYPT_OAEP_HASHALG := sha1
+encrypt-pkcs11 encrypt-dual encrypt-next: export OCICRYPT_CONFIG := internal
+encrypt-pkcs11 encrypt-dual encrypt-next: export OCICRYPT_OAEP_HASHALG := sha1
 
 encrypt-pkcs11: setup
 	$(call encrypt,enc-pkcs11,pkcs11,--encryption-key pkcs11:$(KEYS)/enc.pub)
@@ -55,6 +55,10 @@ encrypt-pkcs11: setup
 # same key pair.
 encrypt-dual: setup
 	$(call encrypt,enc-dual,jwe pkcs11,--encryption-key jwe:$(KEYS)/enc.pub --encryption-key pkcs11:$(KEYS)/enc.pub)
+
+# The release of the next key period, encrypted to its image key.
+encrypt-next: setup
+	$(call encrypt,enc-next,pkcs11,--encryption-key pkcs11:$(KEYS)/next.pub)
 
 # Keyprovider recipient: ocicrypt runs the provider command to wrap and
 # unwrap the layer key, configured by OCICRYPT_KEYPROVIDER_CONFIG. The KMS

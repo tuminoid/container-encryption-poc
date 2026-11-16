@@ -9,22 +9,32 @@
 #                     self-signed.
 #   alt.key, alt.pub  second recipient, for multi-recipient tests
 #   wrong.key         unrelated key, for negative tests
+#   next.key, next.pub  image key of the next key period, RSA 3072: SoftHSM2
+#                     2.6.1 cannot take an RSA 4096 key wrapped
 
 set -eu
 
 OUT="${1:?usage: genkeys.sh <dir>}"
 
-if [[ -f "${OUT}/enc.crt" ]]; then
-    exit 0
-fi
-
 umask 077
 mkdir -p "${OUT}"
 cd "${OUT}"
 
+# rsa <name> <bits>: a key pair, the public half from an existing private key.
+rsa() {
+    [[ -f "$1.key" ]] || openssl genpkey -algorithm RSA -pkeyopt "rsa_keygen_bits:$2" -out "$1.key" 2>/dev/null
+    [[ -f "$1.pub" ]] || openssl pkey -in "$1.key" -pubout -out "$1.pub"
+}
+
+# Added after the first release of this script: an existing directory gains it.
+rsa next 3072
+
+if [[ -f enc.crt ]]; then
+    exit 0
+fi
+
 for k in enc alt wrong; do
-    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "${k}.key" 2>/dev/null
-    openssl pkey -in "${k}.key" -pubout -out "${k}.pub"
+    rsa "${k}" 4096
 done
 
 openssl req -x509 -new -key enc.key -days 365 -subj "/CN=encryption@example.com" \

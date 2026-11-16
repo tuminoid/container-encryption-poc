@@ -11,7 +11,7 @@
 #             configuration: the setting a production node needs
 #   hsm       holds no key file: the key is in a SoftHSM2 token, the key
 #             directory holds only a pkcs11: URI. Runs the derived node image
-#             built from hsm/
+#             built from hsm/. The next key period's key arrives wrapped
 #   provider  holds no key file: a keyprovider command unwraps the layer key
 #             with a KMS key, or with an X-Wing post-quantum private key in
 #             the provider's own directory, configured at the containerd
@@ -27,7 +27,8 @@ include ../common.mk
 CLUSTER := encryption-poc
 # kind v0.33.0 default node image: Kubernetes v1.37.0, containerd v2.3.4
 NODE_IMAGE := kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-HSM_IMAGE := encryption-poc-node-hsm:v1.37.0
+# Built only when missing: bump the revision suffix when hsm/ changes.
+HSM_IMAGE := encryption-poc-node-hsm:v1.37.0-r2
 HSM_PIN := 1234
 IMGCRYPT_VERSION := v2.0.3
 CTD_DECODER := $(BUILD)/ctd-decoder
@@ -51,11 +52,11 @@ HSM_NODE = $(shell $(KUBECTL) get node -l poc-key=hsm -o jsonpath='{.items[0].me
 
 .PHONY: all check-tools setup images ctd-decoder hsm-image node-files cluster \
 	transfer-node local-node hsm-node test decrypt-tests cached-image \
-	plaintext-at-rest hsm-tests provider-tests pq-tests clean
+	plaintext-at-rest hsm-tests key-period-tests provider-tests pq-tests clean
 
 all:
 	@echo "targets: test setup decrypt-tests cached-image plaintext-at-rest hsm-tests"
-	@echo "         provider-tests pq-tests clean"
+	@echo "         key-period-tests provider-tests pq-tests clean"
 
 check-tools: check-base
 	$(call require,go,https://go.dev/doc/install)
@@ -70,7 +71,7 @@ check-tools: check-base
 		exit 1; }
 
 images:
-	$(MAKE) -C ../encrypt encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual \
+	$(MAKE) -C ../encrypt encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-next \
 		encrypt-provider encrypt-pq encrypt-layers many-recipients
 
 $(CTD_DECODER):
@@ -176,7 +177,9 @@ local-node: cluster
 		echo "[FAIL] $$n: explicit local pull configuration not effective"; exit 1; }
 
 # The site imports the delivered private key into its HSM once; afterwards
-# the key exists only in the token. The PIN sits in the node key file.
+# the key exists only in the token. The PIN sits in the node key file. This
+# key is RSA 4096, which SoftHSM2 2.6.1 cannot take wrapped, see
+# key-period-tests, so it is imported in plaintext.
 define hsm-token
 	@docker exec $(HSM_NODE) softhsm2-util --show-slots 2>/dev/null | grep -q 'Label: *poc *$$' || { \
 		docker exec -i $(HSM_NODE) sh -c 'umask 077; cat > /root/enc.key && \
@@ -188,12 +191,17 @@ define hsm-token
 		echo "OK: enc.key imported into the SoftHSM2 token on $(HSM_NODE)"; }
 endef
 
+# cluster keeps an existing cluster, so a new HSM_IMAGE needs a new cluster;
+# keys and registry images stay.
 hsm-node: cluster
+	@[ "$$(docker inspect -f '{{.Config.Image}}' $(HSM_NODE))" = $(HSM_IMAGE) ] || { \
+		echo "[FAIL] $(HSM_NODE) does not run $(HSM_IMAGE); recreate the cluster: make -C k8s clean test"; \
+		exit 1; }
 	$(hsm-token)
 
 setup: images cluster transfer-node local-node hsm-node
 
-test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests provider-tests pq-tests
+test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests key-period-tests provider-tests pq-tests
 	@echo "[OK] k8s: all tests passed"
 
 # Every positive case runs on a cleared node: containerd skips decryption for
@@ -272,7 +280,7 @@ hsm-tests: setup
 	@$(call clear,hsm)
 	@docker exec $(HSM_NODE) softhsm2-util --delete-token --token poc >/dev/null
 	@$(EXPECT) pkcs11-token-removed $(call IMG,enc-pkcs11) hsm pullfail 'Could not find a pkcs11 key' || \
-		{ $(MAKE) -s hsm-node; exit 1; }
+		{ $(MAKE) -s --no-print-directory hsm-node; exit 1; }
 	$(hsm-token)
 	@echo "FINDING: without the OCICRYPT_CONFIG file a PKCS#11 key file breaks all"
 	@echo "         decryption on the node, key files included; the documented"
@@ -286,6 +294,38 @@ hsm-tests: setup
 	$(EXPECT) jwe-hsm-no-config $(call IMG,enc-jwe) hsm pullfail 'No ocicrypt config file was found' || \
 		{ restore; exit 1; }; \
 	restore
+
+# A new key period on the hsm node: the next image key reaches the token
+# wrapped, the node holds both periods' keys, and destroying the old key in
+# the token retires the old period's images. Ends with the token as hsm-node
+# leaves it.
+P11 = docker exec $(HSM_NODE) pkcs11-tool --module /usr/lib/softhsm/libsofthsm2.so \
+	--token-label poc --login --pin $(HSM_PIN)
+PERIOD_RESET = docker exec $(HSM_NODE) softhsm2-util --delete-token --token poc >/dev/null; \
+	rm -f $(NODES)/hsm/next.yaml; $(MAKE) -s --no-print-directory hsm-node
+key-period-tests: setup
+	@echo "FINDING: SoftHSM2 2.6.1 cannot unwrap a wrapped RSA 4096 key; the next"
+	@echo "         period's image key is RSA 3072:"
+	@if out=$$(./hsm-deliver.sh $(HSM_NODE) $(HSM_PIN) $(KEYS)/wrong.key wrong 03 2>&1); then \
+		echo "[FAIL] wrapped RSA 4096 key accepted"; $(PERIOD_RESET); exit 1; fi; \
+	grep -q CKR_GENERAL_ERROR <<<"$$out" || { echo "[FAIL] wrapped RSA 4096 key: $$out"; exit 1; }; \
+	echo "[OK] wrapped RSA 4096 key refused, matched /CKR_GENERAL_ERROR/"
+	@./hsm-deliver.sh $(HSM_NODE) $(HSM_PIN) $(KEYS)/next.key next 02
+	@sed 's/object=enc;/object=next;/' $(NODES)/hsm/enc.yaml > $(NODES)/hsm/next.yaml
+	@echo "Both periods' keys on the node, both releases run:"
+	@$(call clear,hsm)
+	@$(EXPECT) period1-on-hsm $(call IMG,enc-pkcs11) hsm running || { $(PERIOD_RESET); exit 1; }
+	@$(call clear,hsm)
+	@$(EXPECT) period2-on-hsm $(call IMG,enc-next) hsm running || { $(PERIOD_RESET); exit 1; }
+	@echo "The old key destroyed in the token, its URI file left: the old release"
+	@echo "no longer pulls, the new one does:"
+	@$(P11) --delete-object --type privkey --label enc >/dev/null 2>&1
+	@$(call clear,hsm)
+	@$(EXPECT) period1-retired $(call IMG,enc-pkcs11) hsm pullfail "Could not find any object with label 'enc'" || \
+		{ $(PERIOD_RESET); exit 1; }
+	@$(call clear,hsm)
+	@$(EXPECT) period2-after-retire $(call IMG,enc-next) hsm running || { $(PERIOD_RESET); exit 1; }
+	@$(PERIOD_RESET)
 
 # The provider node has no key file: ctd-decoder runs the provider command,
 # which unwraps the layer key with the KMS key. Removing the node's KMS key

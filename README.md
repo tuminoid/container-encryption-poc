@@ -113,6 +113,7 @@ make -C encrypt test
 # Shows which nodes can run an encrypted image (key, wrong key, no key,
 # Transfer Service, explicit local pull, plaintext layers already present,
 # key in a SoftHSM2 token, keyprovider with a KMS key or a post-quantum key),
+# a key period change with the new key delivered wrapped into the token,
 # cached images and plaintext at rest.
 make -C k8s test
 
@@ -193,6 +194,13 @@ make clean          # deletes the cluster, VMs, registry, keys/ and build/
    SoftHSM2 2.6 unwraps RSA-OAEP only with SHA-1, so the POC encrypts with
    `OCICRYPT_OAEP_HASHALG=sha1`; the hash is recorded in the image, so nodes
    need no such setting, and a real HSM keeps the SHA-256 default.
+1. A new key period works at an HSM site without the image key ever being in
+   plaintext there: the token generates an import key pair, the issuer wraps
+   the next period's key to it (an AES-256 transport key under RSA, the key
+   under AES key wrap with padding, RFC 5649), and the token unwraps it. With
+   a `pkcs11:` URI per period the node runs both periods' releases.
+   Destroying the old key in the token retires the old release, while the
+   new one keeps running with the old URI file still in place.
 1. A keyprovider, here `keyprovider/`, a small Go command that wraps the
    layer key with AES-256-GCM under a KMS key, replaces node keys entirely:
    the node holds only the provider and its configuration, and the image
@@ -239,6 +247,7 @@ the test.
 | CRI-O, unlike containerd, decrypts even when the plaintext layers are present, so a node without the key cannot run the image | `crio` |
 | On CRI-O too, a cached decrypted image runs without the key and layers are plaintext in storage | `crio` |
 | CRI-O rejects symlinked key files, and `pkcs7` needs the certificate next to the key | `crio` |
+| SoftHSM2 2.6.1 cannot unwrap a wrapped RSA 4096 private key: `CKR_GENERAL_ERROR`; RSA 3072 unwraps. The image key of the next period is RSA 3072, while `enc.key`, RSA 4096, is imported into the token in plaintext | `k8s` `key-period-tests` |
 | Without a readable `OCICRYPT_CONFIG` file, a PKCS#11 key file in the keys directory breaks all decryption on the node, key files included: `No ocicrypt config file was found`. The `/etc/ocicrypt-pkcs11.conf` named in the ocicrypt source comment is not read | `k8s` `hsm-tests` |
 | ocicrypt hands a keyprovider every private key file in the node key directory (`privkeys`), so a KMS provider receives the node's local keys on every unwrap | `k8s` `provider-tests` |
 | A classical recipient next to a post-quantum one voids the post-quantum protection: every recipient wraps the same layer key, so `enc.key` alone decrypts a `jwe` plus `pq` image, without any provider | `encrypt` `encrypt-pq` |
@@ -251,7 +260,7 @@ the test.
 | Directory | Content |
 | -- | -- |
 | `encrypt/` | Encrypt, assert, decrypt round trip, negative cases, re-encryption, transport, a release as one OCI layout, per-layer encryption of `app/`, many recipients on the ten-layer `layers/`, the Helm chart in `chart/` |
-| `k8s/` | kind cluster with decrypting containerd nodes; `hsm/` derives the node image with SoftHSM2 |
+| `k8s/` | kind cluster with decrypting containerd nodes; `hsm/` derives the node image with SoftHSM2, `hsm-deliver.sh` delivers a key wrapped into its token |
 | `keyprovider/` | Keyprovider command, Go standard library only: `kms` mode with a key directory standing in for the KMS, `pq` mode with X-Wing HPKE, and `keygen` |
 | `crio/` | Ubuntu 24.04 QEMU VM with CRI-O; an Arch Linux VM with the distribution's CRI-O package |
 | `scripts/` | Key generation, encryption assertion |
@@ -266,7 +275,7 @@ Workers in the kind cluster, selected by the `poc-key` node label:
 | `transfer` | decryption key | Transfer Service pull path |
 | `dedup` | no key | Plaintext layers already present |
 | `local` | decryption key | `use_local_image_pull = true` set explicitly, the production node configuration |
-| `hsm` | `pkcs11:` URI, key in a SoftHSM2 token | Decryption through PKCS#11, no key file |
+| `hsm` | `pkcs11:` URI, key in a SoftHSM2 token | Decryption through PKCS#11, no key file; wrapped delivery and a key period change |
 | `provider` | none; keyprovider command, KMS key and X-Wing private key | Decryption through a keyprovider, no key file |
 
 The CRI-O VMs run with QEMU user networking, so they need no root on the
@@ -280,7 +289,7 @@ Cluster API `KubeadmConfig` files, Ignition) writes the same file.
 Pinned components: `registry:3.1.2`, `alpine:3.22` by digest, imgcrypt
 `ctd-decoder` v2.0.3 built from source with cgo, Ubuntu 24.04 cloud image
 20261017 and the CRI-O v1.37.3 release bundle by checksum, SoftHSM2 2.6.1-3
-(Debian) on the `hsm` node and 2.6.1-2.2ubuntu3 in the VM by package version,
-the Arch Linux cloud image 20261115.625457 by checksum with packages from the
-Arch Linux Archive snapshot of 2026-11-15: `cri-o` 1.37.3-1, `crictl`
-1.37.0-1, `softhsm` 2.7.0-2.
+and OpenSC 0.26.1-2 (Debian) on the `hsm` node and SoftHSM2 2.6.1-2.2ubuntu3
+in the VM by package version, the Arch Linux cloud image 20261115.625457 by
+checksum with packages from the Arch Linux Archive snapshot of 2026-11-15:
+`cri-o` 1.37.3-1, `crictl` 1.37.0-1, `softhsm` 2.7.0-2.
