@@ -14,23 +14,23 @@ include ../common.mk
 VM_DIR := $(BUILD)/crio
 VM := VM_DIR=$(VM_DIR) VM_NAME=crio-poc VM_PORT=2210 VM_IMAGE=noble.img VM_MEM=8192 ./vm.sh
 
-# Ubuntu 24.04 cloud image, release 20260926
-IMAGE_URL := https://cloud-images.ubuntu.com/noble/20260926/noble-server-cloudimg-amd64.img
-IMAGE_SHA256 := 6a81c37564db9b1ee84e141922625e1d7c5b389b99bb3c572e0243607d5bb4d2
-CRIO_VERSION := 1.37.2
+# Ubuntu 24.04 cloud image, release 20261017
+IMAGE_URL := https://cloud-images.ubuntu.com/noble/20261017/noble-server-cloudimg-amd64.img
+IMAGE_SHA256 := 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+CRIO_VERSION := 1.37.3
 CRIO_URL := https://storage.googleapis.com/cri-o/artifacts/cri-o.amd64.v$(CRIO_VERSION).tar.gz
-CRIO_SHA256 := b8824b49ac082fe0a445bab498e6b5c8daff90c680092c7f9f098c968c7f5370
+CRIO_SHA256 := d886154e107d57c87cb39740d43ae283b7fc24f42424d493e97e5b856a0c9457
 SOFTHSM_PKG := 2.6.1-2.2ubuntu3
 
-# Arch Linux cloud image 20261001 and an Arch Linux Archive snapshot, which
+# Arch Linux cloud image 20261115 and an Arch Linux Archive snapshot, which
 # pins every package. The kernel stays at the image's version, so its modules
 # remain loadable without a reboot.
 ARCH_DIR := $(BUILD)/crio-arch
 ARCH_VM := VM_DIR=$(ARCH_DIR) VM_NAME=crio-arch-poc VM_PORT=2211 VM_IMAGE=arch.qcow2 VM_MEM=2048 ./vm.sh
-ARCH_IMAGE_URL := https://geo.mirror.pkgbuild.com/images/v20261001.604814/Arch-Linux-x86_64-cloudimg-20261001.604814.qcow2
-ARCH_IMAGE_SHA256 := 360f0fa49db6813bdc8e35bed230a2dc2ae3567b7b5ab74719c0a706e4e34e87
-ARCH_SNAPSHOT := https://archive.archlinux.org/repos/2026/10/13
-ARCH_PKGS := cri-o 1.37.2-1,crictl 1.37.0-1,softhsm 2.7.0-1
+ARCH_IMAGE_URL := https://geo.mirror.pkgbuild.com/images/v20261115.625457/Arch-Linux-x86_64-cloudimg-20261115.625457.qcow2
+ARCH_IMAGE_SHA256 := dbd02830f6eb0fe07ef6e5edaddbae8b577ce4296d9e79118904704cce0a1f60
+ARCH_SNAPSHOT := https://archive.archlinux.org/repos/2026/11/15
+ARCH_PKGS := cri-o 1.37.3-1,crictl 1.37.0-1,softhsm 2.7.0-2
 
 # The host as seen from the VM through QEMU user networking; also in
 # files/50-poc-registry.conf.

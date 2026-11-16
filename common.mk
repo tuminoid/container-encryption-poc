@@ -27,7 +27,7 @@ SRC_IMAGE := docker.io/library/alpine@sha256:3e9b4b680bfc9fb5269227cffbd6d42be39
 TLS := --src-tls-verify=false --dest-tls-verify=false
 REF = docker://$(REGISTRY)/$(REPO):$(1)
 
-SKOPEO_MIN := 1.24.1
+SKOPEO_MIN := 1.25.1
 
 # $(call require,tool,install hint)
 define require

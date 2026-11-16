@@ -388,7 +388,7 @@ artifacts: chart-artifact chart-image
 	@if skopeo copy -q $(TLS) --encryption-key jwe:$(KEYS)/enc.pub \
 		$(CHART_REF):0.1.0 $(CHART_REF):enc 2>$(BUILD)/chart-enc.err; then \
 		echo "[FAIL] the Helm chart was encrypted"; exit 1; fi
-	@grep -q 'no counterpart for mediatype: \\"$(CHART_LAYER)' $(BUILD)/chart-enc.err || \
+	@grep -q 'no counterpart for mediatype: "$(CHART_LAYER)' $(BUILD)/chart-enc.err || \
 		{ echo "[FAIL] unexpected error: $$(cat $(BUILD)/chart-enc.err)"; exit 1; }
 	@if skopeo inspect --raw --tls-verify=false $(CHART_REF):enc >/dev/null 2>&1; then \
 		echo "[FAIL] an encrypted chart was stored"; exit 1; fi

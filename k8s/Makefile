@@ -25,9 +25,9 @@
 include ../common.mk
 
 CLUSTER := encryption-poc
-# kind v0.32.0 default node image: Kubernetes v1.36.1, containerd v2.3.1
-NODE_IMAGE := kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5
-HSM_IMAGE := encryption-poc-node-hsm:v1.36.1
+# kind v0.33.0 default node image: Kubernetes v1.37.0, containerd v2.3.4
+NODE_IMAGE := kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+HSM_IMAGE := encryption-poc-node-hsm:v1.37.0
 HSM_PIN := 1234
 IMGCRYPT_VERSION := v2.0.3
 CTD_DECODER := $(BUILD)/ctd-decoder
@@ -59,7 +59,7 @@ check-tools: check-base
 	$(call require,go,https://go.dev/doc/install)
 	$(call require,git,sudo apt install git)
 	$(call require,gcc,sudo apt install gcc)
-	$(call require,kind,go install sigs.k8s.io/kind@v0.32.0)
+	$(call require,kind,go install sigs.k8s.io/kind@v0.33.0)
 	$(call require,kubectl,https://kubernetes.io/docs/tasks/tools/)
 	@[ "$$(sysctl -n fs.inotify.max_user_instances)" -ge 512 ] || { \
 		echo "error: fs.inotify.max_user_instances too low for a multi-node kind cluster."; \

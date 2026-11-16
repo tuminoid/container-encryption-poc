@@ -74,8 +74,8 @@ Linux host with Docker and buildx, nothing run as root. Each directory's
 
 | Tool | Version |
 | -- | -- |
-| skopeo | 1.24.1 or later, built with cgo for PKCS#11: `CGO_ENABLED=1 go install -tags "containers_image_openpgp exclude_graphdriver_btrfs" go.podman.io/skopeo/cmd/skopeo@v1.24.1` |
-| kind | 0.32.0, node image Kubernetes 1.36.1, containerd 2.3.1 |
+| skopeo | 1.25.1 or later, built with cgo for PKCS#11: `CGO_ENABLED=1 go install -tags "containers_image_openpgp exclude_graphdriver_btrfs" go.podman.io/skopeo/cmd/skopeo@v1.25.1` |
+| kind | 0.33.0, node image Kubernetes 1.37.0, containerd 2.3.4 |
 | go | 1.26 or later, for `crypto/hpke` |
 | helm | 4.2 tested; OCI registry support needs 3.8 or later |
 | kubectl, gcc, git, jq, openssl, curl | current |
@@ -279,8 +279,8 @@ Cluster API `KubeadmConfig` files, Ignition) writes the same file.
 
 Pinned components: `registry:3.1.2`, `alpine:3.22` by digest, imgcrypt
 `ctd-decoder` v2.0.3 built from source with cgo, Ubuntu 24.04 cloud image
-20260926 and the CRI-O v1.37.2 release bundle by checksum, SoftHSM2 2.6.1-3
+20261017 and the CRI-O v1.37.3 release bundle by checksum, SoftHSM2 2.6.1-3
 (Debian) on the `hsm` node and 2.6.1-2.2ubuntu3 in the VM by package version,
-the Arch Linux cloud image 20261001.604814 by checksum with packages from the
-Arch Linux Archive snapshot of 2026-10-13: `cri-o` 1.37.2-1, `crictl`
-1.37.0-1, `softhsm` 2.7.0-1.
+the Arch Linux cloud image 20261115.625457 by checksum with packages from the
+Arch Linux Archive snapshot of 2026-11-15: `cri-o` 1.37.3-1, `crictl`
+1.37.0-1, `softhsm` 2.7.0-2.
