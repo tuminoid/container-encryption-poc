@@ -4,17 +4,18 @@
 # image has to decrypt. containerd skips decryption for layers it already has,
 # so a positive decryption test is only meaningful on a cleared node.
 #
-# usage: clear-node.sh <poc-key> <registry> <base layer chain ID>
+# usage: KUBE_CONTEXT=<context> clear-node.sh <poc-key> <registry> <base layer chain ID>
 
 set -eu
 
 KEY="${1:?poc-key}"
 REGISTRY="${2:?registry}"
 CHAIN="${3:?chain ID of the base layer}"
-NODE="$(kubectl get node -l "poc-key=${KEY}" -o jsonpath='{.items[0].metadata.name}')"
+k() { kubectl --context "${KUBE_CONTEXT:?}" "$@"; }
+NODE="$(k get node -l "poc-key=${KEY}" -o jsonpath='{.items[0].metadata.name}')"
 
 # Test pods only; kube-system pods on the node stay.
-kubectl delete pods --field-selector "spec.nodeName=${NODE}" \
+k delete pods --field-selector "spec.nodeName=${NODE}" \
     --ignore-not-found --now --wait=true >/dev/null 2>&1 || true
 
 # The kubelet garbage collects dead sandboxes lazily; their container

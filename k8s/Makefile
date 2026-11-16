@@ -33,7 +33,9 @@ IMGCRYPT_VERSION := v2.0.3
 CTD_DECODER := $(BUILD)/ctd-decoder
 NODES := $(BUILD)/nodes
 EXPECT := ./expect-pod.sh
-KUBECTL := kubectl --context kind-$(CLUSTER)
+# The helper scripts read the context too: never the current one.
+export KUBE_CONTEXT := kind-$(CLUSTER)
+KUBECTL := kubectl --context $(KUBE_CONTEXT)
 NOKEY_ERR := 'missing private key|none of the private keys could be used|wrong diff id "sha256:e3b0c442'
 
 # Images are referenced by digest, the stable reference to an encrypted image.
@@ -145,7 +147,6 @@ cluster: check-tools registry ctd-decoder hsm-image node-files $(BUILD)/kind.yam
 	@[ "$$(docker inspect -f '{{json .NetworkSettings.Networks.kind}}' $(REGISTRY_NAME))" != null ] || \
 		docker network connect kind $(REGISTRY_NAME)
 	@$(KUBECTL) wait --for=condition=Ready node --all --timeout=180s >/dev/null
-	@$(KUBECTL) config use-context kind-$(CLUSTER) >/dev/null
 
 # kind sets discard_unpacked_layers = true, which makes containerd fall back
 # from the Transfer Service to the local pull path. Undo that on one node to
