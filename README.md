@@ -23,6 +23,8 @@ Yes, with conditions:
    decrypts images referenced by tag. Details in
    [What the POC shows](#what-the-poc-shows).
 
+The production flow and key lifecycle it simulates are in [FLOW.md](FLOW.md).
+
 ```mermaid
 flowchart LR
     build(Plaintext image)
