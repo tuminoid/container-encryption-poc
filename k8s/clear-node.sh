@@ -13,17 +13,15 @@ REGISTRY="${2:?registry}"
 CHAIN="${3:?chain ID of the base layer}"
 NODE="$(kubectl get node -l "poc-key=${KEY}" -o jsonpath='{.items[0].metadata.name}')"
 
-# Test pods only; Kyverno and kube-system pods on the node stay.
-for ns in default admission; do
-    kubectl -n "${ns}" delete pods --field-selector "spec.nodeName=${NODE}" \
-        --ignore-not-found --now --wait=true >/dev/null 2>&1 || true
-done
+# Test pods only; kube-system pods on the node stay.
+kubectl delete pods --field-selector "spec.nodeName=${NODE}" \
+    --ignore-not-found --now --wait=true >/dev/null 2>&1 || true
 
 # The kubelet garbage collects dead sandboxes lazily; their container
 # snapshots keep the image layers alive, so remove them now.
 docker exec "${NODE}" crictl pods -o json |
     jq -r '.items[] | select(.state == "SANDBOX_NOTREADY") |
-        select(.metadata.namespace == "default" or .metadata.namespace == "admission") | .id' |
+        select(.metadata.namespace == "default") | .id' |
     while read -r pod; do
         docker exec "${NODE}" crictl rmp -f "${pod}" >/dev/null
     done

@@ -1,24 +1,20 @@
 # Container image encryption POC, end to end.
 #   encrypt: ocicrypt encryption, decryption and transport with skopeo
-#   sign:    Cosign BYO-PKI signature over the encrypted digest
-#   k8s:     kind cluster whose nodes decrypt at pull, plus Kyverno admission
+#   k8s:     kind cluster whose nodes decrypt at pull
 #   crio:    CRI-O decryption in a QEMU VM
 
 include common.mk
 
-.PHONY: all test encrypt sign k8s crio lint clean
+.PHONY: all test encrypt k8s crio lint clean
 
 all:
-	@echo "targets: test encrypt sign k8s crio lint clean"
+	@echo "targets: test encrypt k8s crio lint clean"
 
-test: encrypt sign k8s crio
+test: encrypt k8s crio
 	@echo "[OK] all POC tests done, see findings above"
 
 encrypt:
 	$(MAKE) -C encrypt test
-
-sign:
-	$(MAKE) -C sign test
 
 k8s:
 	$(MAKE) -C k8s test

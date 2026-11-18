@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CRI-O decryption cases. Runs INSIDE the VM, as the poc user with sudo.
-# Every case sets the key directory and the signature attachment config it
-# needs and removes all images first, so cases are independent and repeatable.
+# Every case sets the key directory it needs and removes all images first, so
+# cases are independent and repeatable.
 #
 # usage: cases.sh <registry/repo> <enc-jwe digest> <base layer ID> [release|distro]
 #   release  the CRI-O release bundle, every case
@@ -14,18 +14,9 @@ JWE_DIGEST="${2:?enc-jwe digest}"
 LAYER="${3:?base layer ID}"
 MODE="${4:-release}"
 KEYS=/etc/crio/keys
-SIGSTORE=/etc/containers/registries.d/50-poc.yaml
 fail=0
 
-# The kubelet removes pods it did not create, including the crictl test pod.
-# Pause it for these cases; the control plane containers keep running.
-if systemctl is-active --quiet kubelet; then
-    sudo systemctl stop kubelet
-    trap 'sudo systemctl start kubelet' EXIT
-fi
-
-# Only POC images and the POC test pod are touched: the VM also runs a
-# kubeadm control plane on the same CRI-O.
+# Only POC images and the POC test pod are touched.
 clear_images() {
     sudo crictl images | awk -v r="${R%%/*}/" 'index($1, r) == 1 {print $3}' |
         xargs -r sudo crictl rmi >/dev/null 2>&1
@@ -41,16 +32,6 @@ keys() {
     for f in "$@"; do
         sudo install -m 600 "/tmp/poc-keys/${f}" "${KEYS}/${f}"
     done
-}
-
-# attachments on|off: whether containers/image reads sigstore signatures
-attachments() {
-    if [[ "$1" == on ]]; then
-        sudo mkdir -p "${SIGSTORE%/*}"
-        sudo install -m 0644 /tmp/poc-files/50-poc-sigstore.yaml "${SIGSTORE}"
-    else
-        sudo rm -f "${SIGSTORE}"
-    fi
 }
 
 # expect <name> <ref> ok|fail [regex]
@@ -121,7 +102,6 @@ if [[ "${MODE}" == distro ]]; then
     exit "${fail}"
 fi
 
-attachments off
 keys enc.key
 expect jwe-with-key "${R}:enc-jwe" ok
 expect many-100-key-last "${R}:enc-many-100" ok
@@ -139,13 +119,6 @@ expect jwe-symlinked-key "${R}:enc-jwe" fail 'symbolic links not supported'
 echo "FINDING: CRI-O cannot pull an encrypted image by digest:"
 keys enc.key
 expect jwe-by-digest "${R}@${JWE_DIGEST}" fail 'Destination specifies a digest'
-
-echo "FINDING: CRI-O cannot decrypt a signed image when it reads signatures,"
-echo "         whatever the policy: decryption rewrites the manifest:"
-attachments on
-expect jwe-signed-attachments-on "${R}:enc-jwe" fail 'Would invalidate signatures'
-expect jwe-bundle-only-attachments-on "${R}:enc-bundle" ok
-attachments off
 
 echo "FINDING: unlike containerd, CRI-O decrypts even when the plaintext layers"
 echo "         are already present, so a node without the key cannot run it:"

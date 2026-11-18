@@ -1,7 +1,8 @@
 # AGENTS.md
 
 Guidance for AI agents working in this repository. See README.md for what the
-POC does and what it found.
+POC does and what it found. Encryption only: signing belongs to
+container-signing-poc and the combined POC, not here.
 
 ## Rules
 
@@ -11,8 +12,8 @@ POC does and what it found.
    `make lint`. Never run the underlying tools directly to produce state that
    a target owns.
 1. Every target is idempotent. Check state first, act only when needed, and
-   keep encrypted images and signatures stable across runs: encryption is not
-   deterministic, so re-encrypting would invalidate signatures.
+   keep encrypted images stable across runs: encryption is not
+   deterministic, so re-encrypting changes every digest.
 1. Every encrypt step is followed by `scripts/assert-encrypted.sh`.
 1. Missing tools fail `check-tools` with the generic install command
    (`go install ...@<version>`, `sudo apt install ...`, or the upstream docs
@@ -33,7 +34,7 @@ POC does and what it found.
 | container `encryption-poc-registry` | Shared registry on `127.0.0.1:5010` |
 | kind cluster `encryption-poc` | Control plane plus eight workers |
 | image `encryption-poc-node-hsm` | Local kind node image with SoftHSM2, for the `hsm` worker |
-| QEMU VM `crio-poc` | CRI-O node with a kubeadm cluster and Kyverno, disk and state in `build/crio`, SSH on `127.0.0.1:2210` |
+| QEMU VM `crio-poc` | CRI-O node, disk and state in `build/crio`, SSH on `127.0.0.1:2210` |
 | QEMU VM `crio-arch-poc` | Arch Linux CRI-O package node for the PKCS#11 case, disk and state in `build/crio-arch`, SSH on `127.0.0.1:2211` |
 
 `make clean` removes all of it.

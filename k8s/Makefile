@@ -36,7 +36,7 @@ EXPECT := ./expect-pod.sh
 KUBECTL := kubectl --context kind-$(CLUSTER)
 NOKEY_ERR := 'missing private key|none of the private keys could be used|wrong diff id "sha256:e3b0c442'
 
-# Images are referenced by digest, as admission and signatures require.
+# Images are referenced by digest, the stable reference to an encrypted image.
 digest = $(shell skopeo inspect --tls-verify=false --format '{{.Digest}}' $(call REF,$(1)))
 IMG = $(CLUSTER_REGISTRY)/$(REPO)@$(call digest,$(1))
 # Chain ID of the plaintext base layer: its diff ID.
@@ -53,7 +53,7 @@ HSM_NODE = $(shell $(KUBECTL) get node -l poc-key=hsm -o jsonpath='{.items[0].me
 
 all:
 	@echo "targets: test setup decrypt-tests cached-image plaintext-at-rest hsm-tests"
-	@echo "         provider-tests pq-tests kyverno-tests kyverno-install kyverno-policy clean"
+	@echo "         provider-tests pq-tests clean"
 
 check-tools: check-base
 	$(call require,go,https://go.dev/doc/install)
@@ -192,8 +192,7 @@ hsm-node: cluster
 
 setup: images cluster transfer-node local-node hsm-node
 
-test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests provider-tests pq-tests \
-	kyverno-tests
+test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests provider-tests pq-tests
 	@echo "[OK] k8s: all tests passed"
 
 # Every positive case runs on a cleared node: containerd skips decryption for
@@ -341,5 +340,3 @@ pq-tests: setup
 clean:
 	-kind delete cluster --name $(CLUSTER)
 	-docker rmi $(HSM_IMAGE) >/dev/null 2>&1
-
-include kyverno.mk

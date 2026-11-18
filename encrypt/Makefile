@@ -1,19 +1,20 @@
 # Image encryption with skopeo and ocicrypt: encrypt, inspect, decrypt,
-# negative cases and transport. All images live in the shared local registry.
+# negative cases, re-encryption, transport and a release as one OCI layout.
+# All images live in the shared local registry.
 
 include ../common.mk
 
 .PHONY: all check-tools setup test encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 \
 	encrypt-dual encrypt-provider encrypt-pq multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
 	app-plain encrypt-layers layers-plain many-keys many-recipients \
-	chart-artifact chart-image artifacts
+	chart-artifact chart-image artifacts rewrap layout
 
 all:
 	@echo "targets: test setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual"
 	@echo "         encrypt-provider encrypt-pq multi-recipient decrypt"
 	@echo "         decrypt-expect-fail transport transport-docker-archive"
 	@echo "         app-plain encrypt-layers layers-plain many-keys many-recipients"
-	@echo "         chart-artifact chart-image artifacts"
+	@echo "         chart-artifact chart-image artifacts rewrap layout"
 
 # pkcs11 recipients are compiled out of skopeo builds without cgo.
 check-tools: check-base
@@ -30,7 +31,7 @@ setup: check-tools keys plain
 test: setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-provider encrypt-pq \
 	multi-recipient decrypt \
 	decrypt-expect-fail transport transport-docker-archive encrypt-layers \
-	many-recipients artifacts
+	many-recipients artifacts rewrap layout
 	@echo "[OK] encrypt: all tests passed"
 
 encrypt-jwe: setup
@@ -156,7 +157,7 @@ decrypt-expect-fail: encrypt-jwe
 	@echo "[OK] copy without key stays encrypted"
 
 # Disconnected hand-off: registry -> oci-archive -> another repository.
-# The manifest digest must survive, or signatures over it are lost.
+# The manifest digest must survive, or references by digest break.
 transport: encrypt-jwe
 	@mkdir -p $(BUILD)
 	@rm -f $(BUILD)/enc-jwe.oci.tar
@@ -177,6 +178,78 @@ transport-docker-archive: encrypt-jwe
 		docker-archive:$(BUILD)/enc-jwe.docker.tar:enc-jwe 2>$(BUILD)/docker-archive.err; then \
 		echo "[FAIL] docker-archive accepted an encrypted image"; exit 1; fi
 	@echo "[OK] docker-archive refused: $$(sed 's/.*msg="//; s/"$$//' $(BUILD)/docker-archive.err)"
+
+# Recipients are fixed at encryption. skopeo cannot add a recipient to an
+# encrypted image, so changing recipients means decrypt and re-encrypt: a new
+# layer key, new layer blobs and a new digest. (ocicrypt itself can re-wrap in
+# place, through containerd tooling; that also changes the digest, since the
+# wrapped keys are manifest annotations.)
+rewrap: decrypt
+	@echo "FINDING: skopeo cannot add a recipient to an encrypted image:"
+	@if skopeo copy -q $(TLS) --decryption-key $(KEYS)/enc.key --encryption-key jwe:$(KEYS)/alt.pub \
+		$(call REF,enc-jwe) $(call REF,enc-rewrap-inplace) 2>$(BUILD)/rewrap.err; then \
+		echo "[FAIL] skopeo re-wrapped in place"; exit 1; fi
+	@grep -q 'cannot be specified together' $(BUILD)/rewrap.err || { cat $(BUILD)/rewrap.err; exit 1; }
+	@echo "[OK] in-place re-wrap refused: $$(sed 's/.*msg="//; s/"$$//' $(BUILD)/rewrap.err)"
+	$(call encrypt,enc-rewrap,jwe,--encryption-key jwe:$(KEYS)/enc.pub --encryption-key jwe:$(KEYS)/alt.pub,dec-jwe)
+	@a=$$(skopeo inspect --tls-verify=false --format '{{.Digest}}' $(call REF,enc-jwe)); \
+	b=$$(skopeo inspect --tls-verify=false --format '{{.Digest}}' $(call REF,enc-rewrap)); \
+	la=$$(skopeo inspect --raw --tls-verify=false $(call REF,enc-jwe) | jq -c '[.layers[].digest]'); \
+	lb=$$(skopeo inspect --raw --tls-verify=false $(call REF,enc-rewrap) | jq -c '[.layers[].digest]'); \
+	[ -n "$$a" ] && [ -n "$$b" ] && [ "$$a" != "$$b" ] || { echo "[FAIL] new recipients kept the digest"; exit 1; }; \
+	[ "$$la" != "$$lb" ] || { echo "[FAIL] re-encryption kept the layer blobs"; exit 1; }; \
+	echo "[OK] new recipients: new layer blobs, digest $$a -> $$b"
+
+# Disconnected hand-off of a release: several encrypted images in one OCI
+# layout, archived with tar and loaded into another repository, as a site
+# would: skopeo reads each image from the tar by name, while writing to an
+# oci-archive replaces it. skopeo warns about the compression of encrypted
+# blobs; the warnings go to layout.err.
+LAYOUT := $(BUILD)/layout
+SITE := $(REGISTRY)/site/$(REPO)
+LAYOUT_IMAGES := enc-jwe enc-pkcs7 app-enc-all app-enc-top
+LAYOUT_COPY := skopeo copy -q --multi-arch all --src-tls-verify=false --dest-tls-verify=false
+
+layout: encrypt-jwe encrypt-pkcs7 encrypt-layers
+	@rm -rf $(LAYOUT)
+	@mkdir -p $(LAYOUT)
+	@echo "FINDING: every copy to an oci-archive destination replaces the archive:"
+	@for t in enc-jwe app-enc-all; do \
+		$(LAYOUT_COPY) $(call REF,$$t) oci-archive:$(LAYOUT)/two.tar:$$t 2>>$(LAYOUT)/layout.err || { cat $(LAYOUT)/layout.err; exit 1; }; done
+	@n=$$(tar -xOf $(LAYOUT)/two.tar index.json | jq -r '[.manifests[].annotations["org.opencontainers.image.ref.name"]] | join(",")'); \
+	[ "$$n" = app-enc-all ] || { echo "[FAIL] oci-archive holds $$n"; exit 1; }; \
+	echo "[OK] oci-archive after two writes holds only app-enc-all"
+	@for t in $(LAYOUT_IMAGES); do \
+		$(LAYOUT_COPY) $(call REF,$$t) oci:$(LAYOUT)/release:$$t 2>>$(LAYOUT)/layout.err || { cat $(LAYOUT)/layout.err; exit 1; }; done
+	@tar -C $(LAYOUT)/release -cf $(LAYOUT)/release.tar .
+	@for t in $(LAYOUT_IMAGES); do \
+		$(LAYOUT_COPY) oci-archive:$(LAYOUT)/release.tar:$$t docker://$(SITE):$$t 2>>$(LAYOUT)/layout.err || { cat $(LAYOUT)/layout.err; exit 1; }; done
+	@for t in $(LAYOUT_IMAGES); do \
+		a=$$(skopeo inspect --tls-verify=false --format '{{.Digest}}' $(call REF,$$t)); \
+		b=$$(skopeo inspect --tls-verify=false --format '{{.Digest}}' docker://$(SITE):$$t); \
+		[ -n "$$a" ] && [ "$$a" = "$$b" ] || { echo "[FAIL] $$t digest changed: $$a -> $$b"; exit 1; }; \
+	done
+	@echo "[OK] $(words $(LAYOUT_IMAGES)) encrypted images in one layout, loaded from the tar: digests kept"
+	@for t in $(LAYOUT_IMAGES); do \
+		case $$t in app-*) p=app-plain ;; *) p=plain ;; esac; \
+		$(LAYOUT_COPY) --decryption-key $(KEYS)/enc.key --decryption-key $(KEYS)/enc.crt docker://$(SITE):$$t \
+			docker://$(REGISTRY)/site/dec:$$t 2>>$(LAYOUT)/layout.err || { cat $(LAYOUT)/layout.err; exit 1; }; \
+		have=$$(skopeo inspect --raw --tls-verify=false docker://$(REGISTRY)/site/dec:$$t | jq -c '[.layers[].digest]'); \
+		want=$$(skopeo inspect --raw --tls-verify=false $(call REF,$$p) | jq -c '[.layers[].digest]'); \
+		[ "$$have" = "$$want" ] || { echo "[FAIL] $$t decrypts to other blobs than $$p"; exit 1; }; \
+	done
+	@echo "[OK] every restored image decrypts to the exact plaintext layer blobs"
+	@echo "FINDING: each encrypted copy of a layer is a blob of its own, and the config names its plaintext:"
+	@base=$$(skopeo inspect --config --tls-verify=false $(call REF,plain) | jq -r '.rootfs.diff_ids[0]'); \
+	n=$$(for t in $(LAYOUT_IMAGES); do \
+		paste <(skopeo inspect --config oci:$(LAYOUT)/release:$$t | jq -r '.rootfs.diff_ids[]') \
+			<(skopeo inspect --raw oci:$(LAYOUT)/release:$$t | jq -r '.layers[].digest'); \
+		done | awk -v b="$$base" '$$1 == b {print $$2}' | sort -u); \
+	pub=$$(skopeo inspect --raw --tls-verify=false $(call REF,plain) | jq -r '.layers[0].digest'); \
+	[ "$$(wc -l <<<"$$n")" = $(words $(LAYOUT_IMAGES)) ] && [ "$$(grep -c "$$pub" <<<"$$n")" = 1 ] || \
+		{ echo "[FAIL] alpine layer blobs: $$n"; exit 1; }; \
+	echo "[OK] the alpine layer is stored $(words $(LAYOUT_IMAGES)) times, encrypted in 3 images and plaintext in" \
+		"app-enc-top; every config names its diff ID $${base:0:19}..."
 
 # Two-layer product image, app/Dockerfile: the pinned public alpine base plus
 # one product layer. Built and pushed with docker once; the push keeps the

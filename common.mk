@@ -28,7 +28,6 @@ TLS := --src-tls-verify=false --dest-tls-verify=false
 REF = docker://$(REGISTRY)/$(REPO):$(1)
 
 SKOPEO_MIN := 1.24.1
-COSIGN_MIN := 3.1.3
 
 # $(call require,tool,install hint)
 define require
@@ -44,8 +43,8 @@ endef
 ASSERT := $(SCRIPTS)/assert-encrypted.sh
 
 # Encryption is not deterministic: every run draws a fresh layer key and so
-# produces a new digest. Encrypt once and keep the result, so signatures made
-# by sign/ stay valid across re-runs.
+# produces a new digest. Encrypt once and keep the result, so references by
+# digest stay valid across re-runs.
 #
 # $(call encrypt,tag,schemes,--encryption-key args[,source tag, default plain])
 define encrypt
@@ -53,12 +52,6 @@ define encrypt
 		skopeo copy -q $(TLS) $(3) $(call REF,$(or $(4),plain)) $(call REF,$(1))
 	@$(ASSERT) $(call REF,$(1)) $(2)
 endef
-
-# Kyverno release manifest, shared by k8s/ and crio/.
-KYVERNO_VERSION := v1.19.1
-KYVERNO_URL := https://github.com/kyverno/kyverno/releases/download/$(KYVERNO_VERSION)/install.yaml
-KYVERNO_SHA256 := d3322cb346d3d42dd0f41e230b0d1d7bc5619960e1c36fdac4d9151d724b88e6
-KYVERNO_YAML := $(BUILD)/kyverno-$(KYVERNO_VERSION).yaml
 
 .PHONY: check-base registry keys plain kms pq provider
 
@@ -89,7 +82,7 @@ check-base:
 	$(call min-version,skopeo,$(shell skopeo --version 2>/dev/null | awk '{print $$3}'),$(SKOPEO_MIN))
 
 # A stopped registry is restarted, never replaced: it holds the encrypted
-# images and signatures, and re-creating it would force re-encryption.
+# images, and re-creating it would force re-encryption.
 registry:
 	@state=$$(docker inspect -f '{{.State.Running}}' $(REGISTRY_NAME) 2>/dev/null || true); \
 	state=$${state//[[:space:]]/}; state=$${state:-absent}; \
@@ -128,13 +121,3 @@ plain: registry
 	@skopeo inspect --tls-verify=false $(call REF,plain) >/dev/null 2>&1 || { \
 		skopeo copy -q --dest-tls-verify=false docker://$(SRC_IMAGE) $(call REF,plain); \
 		echo "OK: plaintext image at $(REGISTRY)/$(REPO):plain"; }
-
-# Release manifest, checksum verified. The POC registry is plain HTTP, so
-# the existing allowInsecureRegistry=false flags are flipped; adding a second
-# flag does not work, the later one wins.
-$(KYVERNO_YAML):
-	@mkdir -p $(BUILD)
-	curl -sSfL -o $@.tmp $(KYVERNO_URL)
-	echo "$(KYVERNO_SHA256)  $@.tmp" | sha256sum -c --quiet
-	sed -e 's/--allowInsecureRegistry=false/--allowInsecureRegistry=true/' $@.tmp > $@
-	rm -f $@.tmp

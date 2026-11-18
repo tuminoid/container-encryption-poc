@@ -1,14 +1,12 @@
 # CRI-O decryption in a disposable Ubuntu 24.04 VM, run with plain QEMU/KVM.
 # kind only runs containerd, so CRI-O gets its own node. The runtime cases
 # drive CRI-O through the CRI with crictl, the PullImage path the kubelet
-# uses. A single-node kubeadm cluster on the same CRI-O then runs the
-# admission cases with Kyverno, as on an OpenShift-like platform. A second,
-# smaller VM runs the Arch Linux CRI-O package: the same CRI-O version,
-# dynamically linked, for the PKCS#11 case the static release binary fails.
+# uses. A second, smaller VM runs the Arch Linux CRI-O package: the same
+# CRI-O version, dynamically linked, for the PKCS#11 case the static release
+# binary fails.
 #
 # The VM and everything it needs live in build/crio. Nothing is installed on
-# the host; CRI-O is installed inside the VM from the pinned release bundle,
-# Kubernetes from the signed upstream apt repository at a pinned version.
+# the host; CRI-O is installed inside the VM from the pinned release bundle.
 # Configuration files copied into the VMs are in files/.
 
 include ../common.mk
@@ -22,9 +20,6 @@ IMAGE_SHA256 := 6a81c37564db9b1ee84e141922625e1d7c5b389b99bb3c572e0243607d5bb4d2
 CRIO_VERSION := 1.37.2
 CRIO_URL := https://storage.googleapis.com/cri-o/artifacts/cri-o.amd64.v$(CRIO_VERSION).tar.gz
 CRIO_SHA256 := b8824b49ac082fe0a445bab498e6b5c8daff90c680092c7f9f098c968c7f5370
-# Repository in files/kubernetes.list
-K8S_PKG := 1.37.1-1.1
-K8S_KEY_URL := https://pkgs.k8s.io/core:/stable:/v1.37/deb/Release.key
 SOFTHSM_PKG := 2.6.1-2.2ubuntu3
 
 # Arch Linux cloud image 20261001 and an Arch Linux Archive snapshot, which
@@ -38,16 +33,16 @@ ARCH_SNAPSHOT := https://archive.archlinux.org/repos/2026/10/13
 ARCH_PKGS := cri-o 1.37.2-1,crictl 1.37.0-1,softhsm 2.7.0-1
 
 # The host as seen from the VM through QEMU user networking; also in
-# files/50-poc-registry.conf and files/50-poc-sigstore.yaml.
+# files/50-poc-registry.conf.
 VM_REGISTRY := 10.0.2.2:5010
 
-.PHONY: all check-tools setup vm provision files images kubernetes kyverno \
-	copy-keys runtime-tests admission-tests arch-vm arch-provision distro-tests \
+.PHONY: all check-tools setup vm provision files images \
+	copy-keys runtime-tests arch-vm arch-provision distro-tests \
 	test vm-stop clean
 
 all:
-	@echo "targets: test setup vm provision kubernetes kyverno runtime-tests"
-	@echo "         admission-tests arch-vm arch-provision distro-tests vm-stop clean"
+	@echo "targets: test setup vm provision runtime-tests arch-vm arch-provision"
+	@echo "         distro-tests vm-stop clean"
 
 check-tools: check-base
 	$(call require,qemu-system-x86_64,sudo apt install qemu-system-x86)
@@ -133,44 +128,10 @@ provision: files $(VM_DIR)/crio.tar.gz $(PROVIDER)
 	@echo "OK: CRI-O $(CRIO_VERSION) running in the VM"
 
 images:
-	$(MAKE) -C ../sign sign-legacy sign-bundle
 	$(MAKE) -C ../encrypt encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-provider encrypt-pq \
 		many-recipients
 
-# Single-node kubeadm cluster on the VM's CRI-O, created once. The bridge CNI
-# shipped in the CRI-O bundle provides pod networking.
-kubernetes: provision
-	@$(VM) ssh 'set -e; \
-		if ! kubectl get node >/dev/null 2>&1; then \
-			sudo modprobe br_netfilter; sudo modprobe overlay; \
-			sudo install -m 0644 /tmp/poc-files/90-k8s.conf /etc/sysctl.d/90-k8s.conf; \
-			sudo sysctl -q --system; \
-			curl -fsSL -o /tmp/k8s-release.key $(K8S_KEY_URL); \
-			sudo gpg --batch --yes --dearmor -o /etc/apt/keyrings/kubernetes.gpg /tmp/k8s-release.key; \
-			sudo install -m 0644 /tmp/poc-files/kubernetes.list /etc/apt/sources.list.d/kubernetes.list; \
-			sudo apt-get update -qq; \
-			sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-				kubelet=$(K8S_PKG) kubeadm=$(K8S_PKG) kubectl=$(K8S_PKG) >/dev/null 2>&1; \
-			sudo install -m 0644 /etc/cni/net.d/10-crio-bridge.conflist.disabled \
-				/etc/cni/net.d/10-crio-bridge.conflist; \
-			sudo systemctl restart crio; \
-			sudo kubeadm init --cri-socket=unix:///var/run/crio/crio.sock \
-				--pod-network-cidr=10.85.0.0/16 --skip-token-print >/tmp/kubeadm.log 2>&1 || \
-				{ tail -20 /tmp/kubeadm.log; exit 1; }; \
-			mkdir -p ~/.kube; sudo install -m 0600 -o "$$(id -u)" -g "$$(id -g)" \
-				/etc/kubernetes/admin.conf ~/.kube/config; \
-			kubectl taint nodes --all node-role.kubernetes.io/control-plane- >/dev/null; \
-		fi; \
-		kubectl wait --for=condition=Ready node --all --timeout=180s >/dev/null'
-	@echo "OK: Kubernetes $(K8S_PKG) on CRI-O in the VM"
-
-kyverno: kubernetes $(KYVERNO_YAML)
-	@$(VM) scp $(KYVERNO_YAML) /tmp/kyverno.yaml
-	@$(VM) ssh 'kubectl apply --server-side --force-conflicts -f /tmp/kyverno.yaml >/dev/null && \
-		kubectl -n kyverno rollout status deploy --timeout=300s >/dev/null'
-	@echo "OK: Kyverno $(KYVERNO_VERSION) running in the VM"
-
-setup: kyverno images
+setup: provision images
 
 copy-keys: keys provider vm
 	$(call vm-keys,$(VM))
@@ -180,18 +141,6 @@ runtime-tests: setup copy-keys
 	@$(VM) ssh 'bash /tmp/cases.sh $(VM_REGISTRY)/$(REPO) \
 		$(shell skopeo inspect --tls-verify=false --format '{{.Digest}}' $(call REF,enc-jwe)) \
 		$(shell skopeo inspect --config --tls-verify=false $(call REF,plain) | jq -r '.rootfs.diff_ids[0]')'
-
-# Two policies, identical except for Kyverno's digest handling: pin keeps the
-# defaults (tags rewritten to digests), tag turns them off.
-admission-tests: setup copy-keys
-	@for d in pin tag; do \
-		$(SCRIPTS)/kyverno-policy.sh encrypted-images-signed admission "$(VM_REGISTRY)/*" \
-			$(BUILD)/sign/chain.pem $$d > $(VM_DIR)/policy-$$d.yaml; \
-	done
-	@$(VM) ssh 'mkdir -p /tmp/poc-policy'
-	@for d in pin tag; do $(VM) scp $(VM_DIR)/policy-$$d.yaml /tmp/poc-policy/$$d.yaml; done
-	@$(VM) scp k8s-cases.sh /tmp/k8s-cases.sh
-	@$(VM) ssh 'bash /tmp/k8s-cases.sh $(VM_REGISTRY)/$(REPO) /tmp/poc-policy'
 
 arch-vm: check-tools $(ARCH_DIR)/arch.qcow2
 	@$(ARCH_VM) start
@@ -216,7 +165,7 @@ distro-tests: arch-provision images keys provider
 	@$(ARCH_VM) scp cases.sh /tmp/cases.sh
 	@$(ARCH_VM) ssh 'bash /tmp/cases.sh $(VM_REGISTRY)/$(REPO) - - distro'
 
-test: runtime-tests admission-tests distro-tests
+test: runtime-tests distro-tests
 	@echo "[OK] crio: all tests passed"
 
 vm-stop:
@@ -227,8 +176,7 @@ vm-stop:
 clean: vm-stop
 	rm -f $(VM_DIR)/disk.qcow2 $(VM_DIR)/seed.iso $(VM_DIR)/user-data \
 		$(VM_DIR)/known_hosts $(VM_DIR)/console.log \
-		$(VM_DIR)/id_ed25519 $(VM_DIR)/id_ed25519.pub \
-		$(VM_DIR)/policy-pin.yaml $(VM_DIR)/policy-tag.yaml
+		$(VM_DIR)/id_ed25519 $(VM_DIR)/id_ed25519.pub
 	rm -f $(ARCH_DIR)/disk.qcow2 $(ARCH_DIR)/seed.iso $(ARCH_DIR)/user-data \
 		$(ARCH_DIR)/known_hosts $(ARCH_DIR)/console.log \
 		$(ARCH_DIR)/id_ed25519 $(ARCH_DIR)/id_ed25519.pub
