@@ -16,6 +16,9 @@
 #             with a KMS key, or with an X-Wing post-quantum private key in
 #             the provider's own directory, configured at the containerd
 #             default path
+#   tpm       holds no key file: the key is in a software TPM, delivered
+#             wrapped to its storage key, used through tpm2-pkcs11. Runs the
+#             derived node image built from tpm/
 #
 # Keys reach nodes as plain files in /etc/containerd/ocicrypt/keys, the
 # runtime default. Here they are bind mounts; on real platforms the node
@@ -25,19 +28,19 @@
 include ../common.mk
 
 CLUSTER := encryption-poc
-# kind v0.33.0 default node image: Kubernetes v1.37.0, containerd v2.3.4
-NODE_IMAGE := kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
 # Built only when missing: bump the revision suffix when hsm/ changes.
 HSM_IMAGE := encryption-poc-node-hsm:v1.37.0-r2
 HSM_PIN := 1234
 IMGCRYPT_VERSION := v2.0.3
-CTD_DECODER := $(BUILD)/ctd-decoder
 NODES := $(BUILD)/nodes
 EXPECT := ./expect-pod.sh
 # The helper scripts read the context too: never the current one.
 export KUBE_CONTEXT := kind-$(CLUSTER)
 KUBECTL := kubectl --context $(KUBE_CONTEXT)
 NOKEY_ERR := 'missing private key|none of the private keys could be used|wrong diff id "sha256:e3b0c442'
+# containerd reports any decryption failure as this mismatch at times, see
+# decrypt-tests: the alternative in every pullfail regex of a failing key
+EMPTY_DIFF := wrong diff id "sha256:e3b0c442
 
 # Images are referenced by digest, the stable reference to an encrypted image.
 digest = $(shell skopeo inspect --tls-verify=false --format '{{.Digest}}' $(call REF,$(1)))
@@ -49,14 +52,15 @@ CHAIN = $(shell skopeo inspect --config --tls-verify=false $(call REF,plain) | j
 clear = ./clear-node.sh $(1) $(CLUSTER_REGISTRY) $(CHAIN)
 PROVIDER_NODE = $(shell $(KUBECTL) get node -l poc-key=provider -o jsonpath='{.items[0].metadata.name}')
 HSM_NODE = $(shell $(KUBECTL) get node -l poc-key=hsm -o jsonpath='{.items[0].metadata.name}')
+TPM_NODE = $(shell $(KUBECTL) get node -l poc-key=tpm -o jsonpath='{.items[0].metadata.name}')
 
-.PHONY: all check-tools setup images ctd-decoder hsm-image node-files cluster \
-	transfer-node local-node hsm-node test decrypt-tests cached-image \
-	plaintext-at-rest hsm-tests key-period-tests provider-tests pq-tests clean
+.PHONY: all check-tools setup images ctd-decoder hsm-image tpm-image node-files cluster \
+	transfer-node local-node hsm-node tpm-node test decrypt-tests cached-image \
+	plaintext-at-rest hsm-tests key-period-tests provider-tests pq-tests tpm-tests clean
 
 all:
 	@echo "targets: test setup decrypt-tests cached-image plaintext-at-rest hsm-tests"
-	@echo "         key-period-tests provider-tests pq-tests clean"
+	@echo "         key-period-tests provider-tests pq-tests tpm-tests clean"
 
 check-tools: check-base
 	$(call require,go,https://go.dev/doc/install)
@@ -88,6 +92,11 @@ hsm-image:
 		docker build -q --build-arg NODE_IMAGE=$(NODE_IMAGE) -t $(HSM_IMAGE) hsm >/dev/null; \
 		echo "OK: built $(HSM_IMAGE)"; }
 
+tpm-image:
+	@docker image inspect $(TPM_IMAGE) >/dev/null 2>&1 || { \
+		docker build -q --build-arg NODE_IMAGE=$(NODE_IMAGE) -t $(TPM_IMAGE) -f tpm/Dockerfile . >/dev/null; \
+		echo "OK: built $(TPM_IMAGE)"; }
+
 # Per-node key directories and registry host config. The pkcs7 recipient
 # needs the certificate next to the private key. The hsm node gets the
 # PKCS#11 key file: a URI naming the token, the key and the module. The
@@ -96,7 +105,7 @@ hsm-image:
 # configuration with node paths. The X-Wing key cannot go into the standard
 # key directory: ocicrypt rejects the unknown key type there.
 node-files: keys provider
-	@mkdir -p $(NODES)/right $(NODES)/wrong $(NODES)/none $(NODES)/hsm \
+	@mkdir -p $(NODES)/right $(NODES)/wrong $(NODES)/none $(NODES)/hsm $(NODES)/tpm \
 		$(NODES)/provider $(NODES)/provider-kms $(NODES)/provider-pq
 	@install -m 600 $(KMS)/$(KMS_KEY).key $(NODES)/provider-kms/$(KMS_KEY).key
 	@install -m 600 $(PQ)/$(PQ_KEY).key $(NODES)/provider-pq/$(PQ_KEY).key
@@ -106,6 +115,9 @@ node-files: keys provider
 	@{ echo 'pkcs11:'; \
 	echo '  uri: pkcs11:token=poc;object=enc;type=private?module-name=softhsm2&pin-value=$(HSM_PIN)'; \
 	} > $(NODES)/hsm/enc.yaml
+	@{ echo 'pkcs11:'; \
+	echo '  uri: pkcs11:token=poc;object=next;type=private?module-name=tpm2_pkcs11&pin-value=$(HSM_PIN)'; \
+	} > $(NODES)/tpm/next.yaml
 	@install -m 600 $(KEYS)/enc.key $(NODES)/right/enc.key
 	@install -m 644 $(KEYS)/enc.crt $(NODES)/right/enc.crt
 	@install -m 600 $(KEYS)/wrong.key $(NODES)/wrong/wrong.key
@@ -125,10 +137,10 @@ $(BUILD)/kind.yaml: Makefile
 	echo 'nodes:'; \
 	echo '- role: control-plane'; \
 	echo '  image: $(NODE_IMAGE)'; \
-	for k in right wrong none transfer dedup local hsm provider; do \
+	for k in right wrong none transfer dedup local hsm provider tpm; do \
 		d=$$k; [ $$k = transfer ] || [ $$k = local ] && d=right; [ $$k = dedup ] && d=none; \
 		echo '- role: worker'; \
-		i='$(NODE_IMAGE)'; [ $$k != hsm ] || i='$(HSM_IMAGE)'; echo "  image: $$i"; \
+		i='$(NODE_IMAGE)'; [ $$k != hsm ] || i='$(HSM_IMAGE)'; [ $$k != tpm ] || i='$(TPM_IMAGE)'; echo "  image: $$i"; \
 		echo "  labels: {poc-key: $$k}"; \
 		echo '  extraMounts:'; \
 		echo "  - {hostPath: $(CTD_DECODER), containerPath: /usr/local/bin/ctd-decoder, readOnly: true}"; \
@@ -142,7 +154,7 @@ $(BUILD)/kind.yaml: Makefile
 	done; \
 	} > $@
 
-cluster: check-tools registry ctd-decoder hsm-image node-files $(BUILD)/kind.yaml
+cluster: check-tools registry ctd-decoder hsm-image tpm-image node-files $(BUILD)/kind.yaml
 	@kind get clusters 2>/dev/null | grep -qx $(CLUSTER) || \
 		kind create cluster --name $(CLUSTER) --config $(BUILD)/kind.yaml
 	@[ "$$(docker inspect -f '{{json .NetworkSettings.Networks.kind}}' $(REGISTRY_NAME))" != null ] || \
@@ -199,9 +211,16 @@ hsm-node: cluster
 		exit 1; }
 	$(hsm-token)
 
-setup: images cluster transfer-node local-node hsm-node
+# The token holds the next period's image key, RSA 3072, delivered wrapped.
+tpm-node: cluster
+	@[ -n "$(TPM_NODE)" ] && [ "$$(docker inspect -f '{{.Config.Image}}' $(TPM_NODE))" = $(TPM_IMAGE) ] || { \
+		echo "[FAIL] no worker runs $(TPM_IMAGE); recreate the cluster: make -C k8s clean test"; exit 1; }
+	@./tpm-deliver.sh "docker exec -i $(TPM_NODE) sh" $(TPM_IMAGE) $(HSM_PIN) $(KEYS)/next.key next
 
-test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests key-period-tests provider-tests pq-tests
+setup: images cluster transfer-node local-node hsm-node tpm-node
+
+test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests key-period-tests provider-tests pq-tests \
+	tpm-tests
 	@echo "[OK] k8s: all tests passed"
 
 # Every positive case runs on a cleared node: containerd skips decryption for
@@ -279,7 +298,7 @@ hsm-tests: setup
 	@$(EXPECT) jwe-on-hsm $(call IMG,enc-jwe) hsm pullfail $(NOKEY_ERR)
 	@$(call clear,hsm)
 	@docker exec $(HSM_NODE) softhsm2-util --delete-token --token poc >/dev/null
-	@$(EXPECT) pkcs11-token-removed $(call IMG,enc-pkcs11) hsm pullfail 'Could not find a pkcs11 key' || \
+	@$(EXPECT) pkcs11-token-removed $(call IMG,enc-pkcs11) hsm pullfail 'Could not find a pkcs11 key|$(EMPTY_DIFF)' || \
 		{ $(MAKE) -s --no-print-directory hsm-node; exit 1; }
 	$(hsm-token)
 	@echo "FINDING: without the OCICRYPT_CONFIG file a PKCS#11 key file breaks all"
@@ -321,7 +340,7 @@ key-period-tests: setup
 	@echo "no longer pulls, the new one does:"
 	@$(P11) --delete-object --type privkey --label enc >/dev/null 2>&1
 	@$(call clear,hsm)
-	@$(EXPECT) period1-retired $(call IMG,enc-pkcs11) hsm pullfail "Could not find any object with label 'enc'" || \
+	@$(EXPECT) period1-retired $(call IMG,enc-pkcs11) hsm pullfail "Could not find any object with label 'enc'|$(subst ",\",$(EMPTY_DIFF))" || \
 		{ $(PERIOD_RESET); exit 1; }
 	@$(call clear,hsm)
 	@$(EXPECT) period2-after-retire $(call IMG,enc-next) hsm running || { $(PERIOD_RESET); exit 1; }
@@ -378,6 +397,26 @@ pq-tests: setup
 		{ rm -f $(NODES)/provider/enc.key $(NODES)/provider/$(PQ_KEY).key; exit 1; }
 	@rm -f $(NODES)/provider/enc.key $(NODES)/provider/$(PQ_KEY).key
 
+# The tpm node decrypts through the TPM only; it has no key file. Which RSA
+# sizes the software TPM takes is asserted: the TPM reports the parameters
+# it supports, and a wrapped RSA 4096 key fails at import.
+tpm-tests: setup
+	@echo "FINDING: the software TPM takes RSA 2048 and 3072, not 4096: enc.key cannot"
+	@echo "         be imported; the TPM node holds the next period's RSA 3072 key:"
+	@s=$$(for b in 2048 3072 4096; do if docker exec $(TPM_NODE) tpm2_testparms -T tabrmd:bus_type=system rsa$$b \
+		>/dev/null 2>&1; then echo "$$b"; fi; done | paste -sd,); \
+	[ "$$s" = 2048,3072 ] || { echo "[FAIL] TPM RSA sizes: $$s"; exit 1; }; \
+	echo "[OK] TPM RSA sizes by tpm2_testparms: $$s"
+	@if out=$$(./tpm-deliver.sh "docker exec -i $(TPM_NODE) sh" $(TPM_IMAGE) $(HSM_PIN) $(KEYS)/wrong.key wrong 2>&1); then \
+		echo "[FAIL] wrapped RSA 4096 key imported into the TPM"; exit 1; fi; \
+	grep -q 'value is out of range' <<<"$$out" || { echo "[FAIL] wrapped RSA 4096 key: $$out"; exit 1; }; \
+	echo "[OK] wrapped RSA 4096 key refused by tpm2_import: value is out of range"
+	@$(call clear,tpm)
+	@$(EXPECT) pkcs11-on-tpm $(call IMG,enc-next) tpm running
+	@$(call clear,tpm)
+	@$(EXPECT) jwe-on-tpm $(call IMG,enc-jwe) tpm pullfail $(NOKEY_ERR)
+
 clean:
 	-kind delete cluster --name $(CLUSTER)
-	-docker rmi $(HSM_IMAGE) >/dev/null 2>&1
+	-docker rmi $(HSM_IMAGE) $(TPM_IMAGE) >/dev/null 2>&1
+

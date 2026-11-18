@@ -53,6 +53,12 @@ define encrypt
 	@$(ASSERT) $(call REF,$(1)) $(2)
 endef
 
+# Kyverno release manifest, for target/.
+KYVERNO_VERSION := v1.20.0
+KYVERNO_URL := https://github.com/kyverno/kyverno/releases/download/$(KYVERNO_VERSION)/install.yaml
+KYVERNO_SHA256 := a93cbe980ce77142f6a5b2c0fdee72a2aaa7b1d0434116d2adbed1909dc9483e
+KYVERNO_YAML := $(BUILD)/kyverno-$(KYVERNO_VERSION).yaml
+
 .PHONY: check-base registry keys plain kms pq provider
 
 # Keyprovider: a static Go command from keyprovider/, Go 1.26 for crypto/hpke.
@@ -65,6 +71,20 @@ KMS := $(KEYS)/kms
 KMS_KEY := image-key
 PQ := $(KEYS)/pq
 PQ_KEY := image-pq
+# Host keyprovider configuration of the kms mode, written by encrypt/.
+KEYPROVIDER_CONF := $(BUILD)/keyprovider.json
+
+# kind v0.33.0 default node image: Kubernetes v1.37.0, containerd v2.3.4
+NODE_IMAGE := kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+# kind node image with a software TPM, from k8s/tpm/; built only when
+# missing: bump the revision suffix when tpm/ changes
+TPM_IMAGE := encryption-poc-node-tpm:v1.37.0-r2
+# imgcrypt ctd-decoder built with cgo by k8s/, for containerd nodes
+CTD_DECODER := $(BUILD)/ctd-decoder
+# The CRI-O worker VM of the kubeadm cluster, for crio/vm.sh; crio/ adds the
+# link to the control plane VM when it starts it.
+CRIO_WORKER_VM := VM_DIR=$(BUILD)/crio-worker VM_NAME=crio-worker-poc VM_PORT=2212 \
+	VM_IMAGE=../crio/noble.img VM_MEM=4096
 
 # $(call kp-conf,file,provider name,mode,key dir): keyprovider configuration
 # running the POC provider on this host.
@@ -121,3 +141,13 @@ plain: registry
 	@skopeo inspect --tls-verify=false $(call REF,plain) >/dev/null 2>&1 || { \
 		skopeo copy -q --dest-tls-verify=false docker://$(SRC_IMAGE) $(call REF,plain); \
 		echo "OK: plaintext image at $(REGISTRY)/$(REPO):plain"; }
+
+# Release manifest, checksum verified. The POC registry is plain HTTP, so
+# the existing allowInsecureRegistry=false flags are flipped; adding a second
+# flag does not work, the later one wins.
+$(KYVERNO_YAML):
+	@mkdir -p $(BUILD)
+	curl -sSfL -o $@.tmp $(KYVERNO_URL)
+	echo "$(KYVERNO_SHA256)  $@.tmp" | sha256sum -c --quiet
+	sed -e 's/--allowInsecureRegistry=false/--allowInsecureRegistry=true/' $@.tmp > $@
+	rm -f $@.tmp

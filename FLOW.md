@@ -1,6 +1,6 @@
 # How it is supposed to work
 
-<!-- cSpell:ignore ocicrypt,containerd,skopeo,softhsm,pkcs -->
+<!-- cSpell:ignore ocicrypt,containerd,skopeo,kyverno,softhsm,pkcs,swtpm,etcd -->
 
 The production flow this POC is built to verify, and the target that
 simulates each step. Findings and conditions are in [README.md](README.md).
@@ -13,17 +13,20 @@ Signing is out of scope here; see the README.
 | Key issuer | Image key pairs, one per product and key period | Publishes the public key to build pipelines; delivers the private key to entitled sites only |
 | Build pipeline | Public image key | Builds, encrypts, asserts, packages |
 | Transport | Encrypted images | Registry copy or OCI layout archive; never a key |
-| Site delivery | Site import key, in the site HSM or a delivery key pair | Receives the image key wrapped to it, once per key period |
-| Site operations | Node configuration | Writes the key file or `pkcs11:` URI to nodes |
-| Node runtime | Image key, as a file or in an HSM | Unwraps layer keys, decrypts at pull |
+| Site delivery | Site import key, in the site HSM or TPM, or a delivery key pair | Receives the image key wrapped to it, once per key period |
+| Site operations | Node configuration | Runs the node-setup DaemonSet that installs decryption and places the key file, `pkcs11:` URI or key service configuration |
+| Key service | The image key, or a KMS key | Unwraps layer keys for nodes that present a client certificate |
+| Admission | Nothing secret | Admits encrypted images only; never a key |
+| Node runtime | Image key as a file, in an HSM or TPM, or a key service client certificate | Unwraps layer keys, decrypts at pull |
 
 ## Keys
 
 | Key | What | Lifetime |
 | -- | -- | -- |
 | Layer key | Random AES-256 per layer and encryption run, wrapped per recipient into the manifest | One image |
-| Image key pair | RSA; the public half wraps layer keys, the private half sits on nodes | Key period |
-| Site import key | Key pair the site generates, in its HSM where it has one; the image key travels wrapped to it | Per delivery or per HSM |
+| Image key pair | RSA; the public half wraps layer keys, the private half sits on nodes or in the key service | Key period |
+| Site import key | Key pair the site generates, in its HSM or TPM where it has one; the image key travels wrapped to it | Per delivery, per HSM or per TPM |
+| Key service client certificate | Per node, from the key service CA | Node lifetime |
 
 ## Flow
 
@@ -34,27 +37,34 @@ sequenceDiagram
     participant T as Transport
     participant S as Site delivery
     participant O as Site operations
+    participant A as Admission
     participant N as Node runtime
     I->>B: public image key
-    B->>B: build, encrypt, assert +encrypted
+    B->>B: build, encrypt on promotion, assert +encrypted
     B->>T: registry copy or OCI layout
     S->>I: site import public key
     I->>S: image key wrapped to it, once per key period
-    S->>O: unwrapped in the HSM, or as a key file
-    O->>N: node configuration: key file or pkcs11 URI
+    S->>O: unwrapped in the HSM or TPM, or into the key service
+    O->>N: node-setup DaemonSet: decoder, runtime configuration, key reference
     T->>N: encrypted image
-    N->>N: unwrap layer key, decrypt, unpack, run
+    A->>A: require +encrypted on every layer, no key
+    A->>N: pod admitted
+    N->>N: unwrap layer key, locally or by the key service, decrypt, unpack, run
 ```
 
 | Step | Simulated by |
 | -- | -- |
 | Issue image keys | `scripts/genkeys.sh`: key files stand in for the issuer |
 | Encrypt with the public key only, assert | `encrypt` `encrypt-*`, `scripts/assert-encrypted.sh` |
-| Transport, connected or as an archive | `encrypt` `transport`, `layout` |
-| Deliver the image key wrapped into the site HSM | `k8s/hsm-deliver.sh`, `k8s` `key-period-tests` |
-| Write the key file or URI to nodes | Bind mounts on kind; copied over SSH into the CRI-O VMs |
-| Decrypt at pull | `k8s` `decrypt-tests`, `hsm-tests`, `crio` |
-| Per-pull KMS instead of node keys | `k8s` `provider-tests`, the keyprovider's `kms` mode |
+| Encrypt on promotion into the release repository | `encrypt` `promote` |
+| Transport, connected or as an archive | `encrypt` `transport`, `layout`, `promote` |
+| Deliver the image key wrapped into the site HSM or TPM | `k8s/hsm-deliver.sh`, `k8s/tpm-deliver.sh`, `k8s` `key-period-tests`, `tpm-tests` |
+| Write the key file or URI to nodes | Bind mounts on kind; copied over SSH into the CRI-O VMs; the node-setup DaemonSet in `target` `node-setup-tests` |
+| Unwrap through a key service | `target` `key-service-tests` |
+| Admit encrypted images only | `target` `encrypted-only-tests` |
+| Decrypt at pull | `k8s` `decrypt-tests`, `hsm-tests`, `tpm-tests`, `crio` |
+| Per-pull KMS instead of node keys | `k8s` `provider-tests`, the keyprovider's `kms` mode; as a service, `target` `key-service-tests` |
+| The whole flow in order | `target` `flow` |
 
 ## Lifecycle
 
@@ -63,7 +73,8 @@ sequenceDiagram
 | New release, same key period | Encrypt to the current public key, ship; no key action | `encrypt` |
 | New key period | Deliver the new image key; nodes hold both keys until the old period's images retire | `k8s` `key-period-tests` |
 | Old period retired | Destroy the old key in the HSM or remove its file, then remove its images from nodes | `k8s` `key-period-tests`, `cached-image` |
-| Node replaced | Node configuration writes the key again; an HSM node needs its own delivery | Not simulated |
+| Node joins or is replaced | Joins tainted; the node-setup DaemonSet sets it up and lifts the taint; an HSM or TPM node needs its own delivery | `target` `node-setup-tests` |
+| Key service unavailable | New pulls fail; cached images keep running | `target` `key-service-tests` |
 | Recipient change | Decrypt and re-encrypt: new layer blobs, new digest | `encrypt` `rewrap` |
 | Image key leaked | Every image of its key period readable; start a new key period | Not simulated |
 
@@ -71,6 +82,9 @@ sequenceDiagram
 
 1. The issuer is key files, not a KMS or PKI service.
 1. Entitlement, authentication and audit of the delivery channel.
-1. A real HSM: SoftHSM2 stands in, with its limits recorded as findings.
+1. A real HSM or TPM: SoftHSM2 and swtpm stand in, with their limits
+   recorded as findings.
+1. A KMS behind the key service: it reads its key from a Kubernetes Secret,
+   whose protection at rest is a finding.
 1. Disconnected delivery of the key; images travel as an OCI layout.
 1. Signing and signature verification.

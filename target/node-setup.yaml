@@ -1,0 +1,92 @@
+# Node setup: a privileged DaemonSet on nodes labelled
+# poc.example.com/node-setup=enabled. Such nodes join with the
+# poc.example.com/node-setup NoSchedule taint; the DaemonSet tolerates it and
+# lifts it once the node can decrypt. The node case comes from the Secrets
+# node-keys and node-tls and the ConfigMap node-setup, written by make; a
+# rollout restart applies a changed case. __IMAGE__ is the tools image by
+# digest; make creates the namespace poc-system with the Secrets.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: node-setup
+  namespace: poc-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: poc-node-setup
+rules:
+- apiGroups: [""]
+  resources: [nodes]
+  verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: poc-node-setup
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: poc-node-setup
+subjects:
+- kind: ServiceAccount
+  name: node-setup
+  namespace: poc-system
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-setup
+  namespace: poc-system
+spec:
+  selector:
+    matchLabels:
+      app: node-setup
+  template:
+    metadata:
+      labels:
+        app: node-setup
+    spec:
+      serviceAccountName: node-setup
+      hostPID: true
+      terminationGracePeriodSeconds: 0
+      nodeSelector:
+        poc.example.com/node-setup: enabled
+      tolerations:
+      - key: poc.example.com/node-setup
+        operator: Exists
+        effect: NoSchedule
+      initContainers:
+      - name: setup
+        image: __IMAGE__
+        command: [/bin/node-setup.sh]
+        securityContext:
+          privileged: true
+        env:
+        - name: NODE
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        volumeMounts:
+        - {name: host, mountPath: /host}
+        - {name: keys, mountPath: /config/keys, readOnly: true}
+        - {name: node, mountPath: /config/node, readOnly: true}
+        - {name: tls, mountPath: /config/tls, readOnly: true}
+      containers:
+      - name: done
+        image: __IMAGE__
+        command: [sleep, "2147483647"]
+      volumes:
+      - name: host
+        hostPath:
+          path: /
+          type: Directory
+      - name: keys
+        secret:
+          secretName: node-keys
+      - name: node
+        configMap:
+          name: node-setup
+      - name: tls
+        secret:
+          secretName: node-tls

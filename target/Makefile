@@ -1,0 +1,220 @@
+# Target level: the same proofs on containerd and CRI-O, without the
+# shortcuts of k8s/ and crio/. Nothing decryption-related reaches a node by
+# a bind mount or by hand: the node-setup DaemonSet sets nodes up, the key
+# stays in a key service the runtime calls over TLS with a client
+# certificate, and admission requires every image layer to be encrypted.
+#
+#   containerd  kind cluster: control plane and two workers on the stock node
+#               image. Both workers join tainted; worker is set up by the
+#               DaemonSet, worker2 stays at stock between the before and
+#               after cases. The only node-level configuration is registry
+#               access: certs.d for the plain HTTP POC registry.
+#   crio        the kubeadm cluster of crio/ with a second VM joined as a
+#               worker after the DaemonSet exists; the control plane keeps
+#               its crio/ setup and runs no target cases.
+#
+# Each case target runs on both runtimes; append -containerd or -crio for
+# one. flow runs the whole flow in order.
+
+include ../common.mk
+
+CLUSTER := encryption-poc-target
+T := $(BUILD)/target
+RUNTIMES := containerd crio
+TAINT := poc.example.com/node-setup
+
+KCFG_containerd := $(T)/kubeconfig
+KCFG_crio := $(BUILD)/crio/kubeconfig
+KUBECTL_containerd := kubectl --kubeconfig $(KCFG_containerd)
+KUBECTL_crio := kubectl --kubeconfig $(KCFG_crio)
+# The registry as nodes and Kyverno see it. kind: its IP on the kind
+# network, for which go-containerregistry in Kyverno falls back to plain
+# HTTP. CRI-O: the host through QEMU user networking.
+REG_containerd = $(shell docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' $(REGISTRY_NAME)):5000
+REG_crio := 10.0.2.2:5010
+# Node under test, and the node of the before and after case with its end
+# state: kind keeps a stock worker, the CRI-O worker ends set up.
+NODE_containerd := $(CLUSTER)-worker
+FRESH_containerd := $(CLUSTER)-worker2
+END_containerd := bare
+NODE_crio := crio-worker-poc
+FRESH_crio := crio-worker-poc
+END_crio := setup
+
+TOOLS_DIGEST = $(shell cat $(T)/tools.digest 2>/dev/null)
+TOOLS = $(REG_$(1))/poc/tools@$(TOOLS_DIGEST)
+digest_of = $(shell skopeo inspect --tls-verify=false --format '{{.Digest}}' docker://$(REGISTRY)/$(1):$(2))
+# $(call ref,runtime,repository,tag): by digest on containerd, by tag on CRI-O
+ref = $(if $(filter crio,$(1)),$(REG_crio)/$(2):$(3),$(REG_containerd)/$(2)@$(call digest_of,$(2),$(3)))
+RELEASE = $(call ref,$(1),site/release,flow)
+CHAIN = $(shell skopeo inspect --config --tls-verify=false $(call REF,plain) | jq -r '.rootfs.diff_ids[0]')
+# $(call cases,runtime,node): cases.sh on that runtime's cluster and node
+cases = RUNTIME=$(1) KUBECONFIG=$(KCFG_$(1)) REG=$(REG_$(1)) KEYS=$(KEYS) CHAIN=$(CHAIN) NODE=$(2) \
+	$(CRIO_WORKER_VM) ./cases.sh
+
+.PHONY: all check-tools images kind-cluster cluster tools node-setup-tests key-service-tests \
+	secret-at-rest encrypted-only-tests flow test clean
+
+all:
+	@echo "targets: test flow node-setup-tests key-service-tests secret-at-rest encrypted-only-tests"
+	@echo "         clean; append -containerd or -crio for one runtime"
+
+check-tools: check-base
+	$(call require,kind,go install sigs.k8s.io/kind@v0.33.0)
+	$(call require,kubectl,https://kubernetes.io/docs/tasks/tools/)
+
+images:
+	$(MAKE) -C ../encrypt promote encrypt-layers
+
+$(T)/kind.yaml: Makefile
+	@mkdir -p $(T)/certs.d
+	@{ \
+	echo 'kind: Cluster'; \
+	echo 'apiVersion: kind.x-k8s.io/v1alpha4'; \
+	echo 'containerdConfigPatches:'; \
+	echo '- |-'; \
+	echo '  [plugins."io.containerd.grpc.v1.cri".registry]'; \
+	echo '    config_path = "/etc/containerd/certs.d"'; \
+	echo 'nodes:'; \
+	for r in control-plane enabled disabled; do \
+		role=worker; [ $$r != control-plane ] || role=control-plane; \
+		echo "- role: $$role"; \
+		echo '  image: $(NODE_IMAGE)'; \
+		echo '  extraMounts:'; \
+		echo "  - {hostPath: $(T)/certs.d, containerPath: /etc/containerd/certs.d, readOnly: true}"; \
+		[ $$r = control-plane ] && continue; \
+		echo "  labels: {$(TAINT): $$r}"; \
+		echo '  kubeadmConfigPatches:'; \
+		echo '  - |'; \
+		echo '    kind: JoinConfiguration'; \
+		echo '    nodeRegistration:'; \
+		echo '      taints:'; \
+		echo '      - {key: $(TAINT), value: pending, effect: NoSchedule}'; \
+	done; \
+	} > $@
+
+# The registry entry is written after the registry joined the kind network:
+# containerd reads certs.d on every pull.
+kind-cluster: check-tools registry $(T)/kind.yaml
+	@kind get clusters 2>/dev/null | grep -qx $(CLUSTER) || \
+		kind create cluster --name $(CLUSTER) --kubeconfig $(KCFG_containerd) --config $(T)/kind.yaml
+	@[ "$$(docker inspect -f '{{json .NetworkSettings.Networks.kind}}' $(REGISTRY_NAME))" != null ] || \
+		docker network connect kind $(REGISTRY_NAME)
+
+cluster: kind-cluster
+	@mkdir -p $(T)/certs.d/$(REG_containerd)
+	@{ echo '[host."http://$(REG_containerd)"]'; echo '  capabilities = ["pull", "resolve"]'; } \
+		> $(T)/certs.d/$(REG_containerd)/hosts.toml
+	@$(KUBECTL_containerd) wait --for=condition=Ready node --all --timeout=180s >/dev/null
+
+# The tools image: node setup, ctd-decoder and the key service. Rebuilt when
+# an input changed or the registry lost it.
+$(T)/tools.digest: tools/Dockerfile node-setup.sh $(CTD_DECODER) $(PROVIDER)
+	@mkdir -p $(T)/tools
+	@cp $(CTD_DECODER) $(PROVIDER) node-setup.sh $(T)/tools/
+	@docker build -q --provenance=false --sbom=false -f tools/Dockerfile -t $(REGISTRY)/poc/tools:latest \
+		$(T)/tools >/dev/null
+	@docker push -q $(REGISTRY)/poc/tools:latest >/dev/null
+	@skopeo inspect --tls-verify=false --format '{{.Digest}}' docker://$(REGISTRY)/poc/tools:latest > $@
+	@echo "OK: tools image $(REGISTRY)/poc/tools@$$(cat $@)"
+
+tools: check-tools registry $(PROVIDER)
+	$(MAKE) -C ../k8s ctd-decoder
+	@[ -n "$(TOOLS_DIGEST)" ] && skopeo inspect --raw --tls-verify=false \
+		docker://$(REGISTRY)/poc/tools@$(TOOLS_DIGEST) >/dev/null 2>&1 || rm -f $(T)/tools.digest
+	@$(MAKE) -s --no-print-directory $(T)/tools.digest
+
+# $(call deploy,runtime): the key service with its Secrets, the node case,
+# and the node-setup DaemonSet
+define deploy
+	@$(KUBECTL_$(1)) get ns poc-system >/dev/null 2>&1 || $(KUBECTL_$(1)) create ns poc-system >/dev/null
+	@$(KUBECTL_$(1)) -n poc-system create secret generic keyprovider-kms \
+		--from-file=$(KMS_KEY).key=$(KMS)/$(KMS_KEY).key --dry-run=client -o yaml | $(KUBECTL_$(1)) apply -f - >/dev/null
+	@$(KUBECTL_$(1)) -n poc-system create secret generic keyprovider-tls \
+		$(foreach f,server.crt server.key ca.crt,--from-file=$(f)=$(KEYS)/kp-tls/$(f)) \
+		--dry-run=client -o yaml | $(KUBECTL_$(1)) apply -f - >/dev/null
+	@$(call cases,$(1),$(NODE_$(1))) case service client
+	@for f in keyprovider.yaml node-setup.yaml; do \
+		sed 's|__IMAGE__|$(call TOOLS,$(1))|' $$f | $(KUBECTL_$(1)) apply -f - >/dev/null; done
+endef
+
+# $(call ready,runtime): the DaemonSets rolled out on every enabled node
+define ready
+	@for w in ds/node-setup deploy/keyprovider ds/keyprovider-local; do \
+		$(KUBECTL_$(1)) -n poc-system rollout status $$w --timeout=300s >/dev/null || \
+			{ echo "[FAIL] $(1): $$w not ready"; exit 1; }; done
+	@echo "OK: $(1): nodes set up by the node-setup DaemonSet, key service running"
+endef
+
+# $(call kyverno,runtime): the pinned release, reconciled on every run
+define kyverno
+	@$(KUBECTL_$(1)) apply --server-side --force-conflicts -f $(KYVERNO_YAML) >/dev/null
+	@$(KUBECTL_$(1)) -n kyverno rollout status deploy --timeout=300s >/dev/null
+endef
+
+setup-containerd: cluster tools images kms $(KYVERNO_YAML)
+	$(call deploy,containerd)
+	$(call ready,containerd)
+	$(call kyverno,containerd)
+
+setup-crio: tools images kms $(KYVERNO_YAML)
+	$(MAKE) -C ../crio kubernetes
+	$(call deploy,crio)
+	$(MAKE) -C ../crio worker
+	$(call ready,crio)
+	$(call kyverno,crio)
+
+# The encryption policy for the namespace flow. Applied with retries, as a
+# finished rollout does not mean the policy webhook answers yet.
+policy-%: setup-%
+	@$(KUBECTL_$*) get ns flow >/dev/null 2>&1 || $(KUBECTL_$*) create ns flow >/dev/null
+	@./policy.sh flow "$(REG_$*)/*" > $(T)/policy-$*.yaml
+	@for i in $$(seq 1 60); do out=$$($(KUBECTL_$*) apply -f $(T)/policy-$*.yaml 2>&1) && break; \
+		[ $$i = 60 ] && { echo "[FAIL] policy not applied: $$out"; exit 1; }; sleep 2; done
+	@$(KUBECTL_$*) wait --for=jsonpath='{.status.conditionStatus.ready}'=true ivpol/encrypted --timeout=120s >/dev/null || \
+		{ echo "[FAIL] policy encrypted not ready"; exit 1; }
+
+node-setup-tests-%: setup-%
+	@echo "== $*: node setup by the DaemonSet, before and after"
+	@$(call cases,$*,$(FRESH_$*)) node-setup $(END_$*) $(call RELEASE,$*)
+
+key-service-tests-%: setup-%
+	@echo "== $*: key service, no key file on the node"
+	@$(call cases,$*,$(NODE_$*)) key-service $(call RELEASE,$*)
+
+secret-at-rest-%: setup-%
+	@$(call cases,$*,$(NODE_$*)) secret-at-rest
+
+encrypted-only-tests-%: policy-%
+	@echo "== $*: admitting encrypted images only"
+	@echo "FINDING: an ImageValidatingPolicy needs an attestor even when no rule verifies a signature:"
+	@./policy.sh flow "$(REG_$*)/*" none > $(T)/policy-encrypted-bare.yaml
+	@if out=$$($(KUBECTL_$*) apply --dry-run=server -f $(T)/policy-encrypted-bare.yaml 2>&1); then \
+		echo "[FAIL] policy without an attestor accepted"; exit 1; fi; \
+	grep -q 'spec.attestors: Required value' <<<"$$out" || { echo "[FAIL] $$out"; exit 1; }; \
+	echo "[OK] encryption policy without an attestor refused: spec.attestors: Required value"
+	@$(call cases,$*,$(NODE_$*)) encrypted-only $(call RELEASE,$*) $(call ref,$*,build/alpine,plain) \
+		$(call ref,$*,alpine,app-enc-top) $(call TOOLS,$*)
+
+# The whole flow in order. Each step is idempotent, so a step done before
+# only checks its state.
+flow-%:
+	@echo "== flow on $*: encrypt on promotion, export and import"
+	$(MAKE) -C ../encrypt promote
+	@echo "== flow on $*: encryption policy, node setup, key service"
+	$(MAKE) --no-print-directory policy-$*
+	@echo "== flow on $*: decryption through the key service, no key on the node"
+	@$(call cases,$*,$(NODE_$*)) flow $(call RELEASE,$*)
+
+node-setup-tests: $(addprefix node-setup-tests-,$(RUNTIMES))
+key-service-tests: $(addprefix key-service-tests-,$(RUNTIMES))
+secret-at-rest: $(addprefix secret-at-rest-,$(RUNTIMES))
+encrypted-only-tests: $(addprefix encrypted-only-tests-,$(RUNTIMES))
+flow: $(addprefix flow-,$(RUNTIMES))
+
+test: node-setup-tests key-service-tests secret-at-rest encrypted-only-tests flow
+	@echo "[OK] target: all tests passed"
+
+clean:
+	-kind delete cluster --name $(CLUSTER) --kubeconfig $(KCFG_containerd)
+	-docker rmi $(REGISTRY)/poc/tools:latest >/dev/null 2>&1

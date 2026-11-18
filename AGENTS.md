@@ -29,12 +29,14 @@ container-signing-poc and the combined POC, not here.
 
 | Path | Content |
 | -- | -- |
-| `keys/` | Generated key material, `keys/kms/` the keyprovider's KMS keys, `keys/pq/` its X-Wing key pair, `keys/many/` 99 extra recipient keys, git-ignored |
+| `keys/` | Generated key material, `keys/kms/` the keyprovider's KMS keys, `keys/pq/` its X-Wing key pair, `keys/many/` 99 extra recipient keys, `keys/kp-tls/` the key service TLS CA and certificates, git-ignored |
 | `build/` | ctd-decoder, keyprovider, imgcrypt checkout, node files, manifests, git-ignored |
 | container `encryption-poc-registry` | Shared registry on `127.0.0.1:5010` |
-| kind cluster `encryption-poc` | Control plane plus eight workers |
-| image `encryption-poc-node-hsm` | Local kind node image with SoftHSM2, for the `hsm` worker |
-| QEMU VM `crio-poc` | CRI-O node, disk and state in `build/crio`, SSH on `127.0.0.1:2210` |
-| QEMU VM `crio-arch-poc` | Arch Linux CRI-O package node for the PKCS#11 case, disk and state in `build/crio-arch`, SSH on `127.0.0.1:2211` |
+| kind cluster `encryption-poc` | Control plane plus nine workers, the `poc-key` cases |
+| kind cluster `encryption-poc-target` | Control plane plus two workers for `target/`, kubeconfig in `build/target` |
+| images `encryption-poc-node-hsm`, `encryption-poc-node-tpm` | Local kind node images with SoftHSM2 and a software TPM, for the `hsm` and `tpm` workers |
+| QEMU VM `crio-poc` | CRI-O node with a kubeadm cluster, disk and state in `build/crio`, SSH on `127.0.0.1:2210`, API on `127.0.0.1:2213` |
+| QEMU VM `crio-worker-poc` | CRI-O worker of that cluster for `target/`, disk and state in `build/crio-worker`, SSH on `127.0.0.1:2212`, linked to `crio-poc` over UDP `127.0.0.1:2220` and `2221` |
+| QEMU VM `crio-arch-poc` | Arch Linux CRI-O package node for the PKCS#11 cases, disk and state in `build/crio-arch`, SSH on `127.0.0.1:2211` |
 
 `make clean` removes all of it.

@@ -11,12 +11,18 @@
 //	    <key-dir>/<key-id>.key. Encrypt with --encryption-key provider:pq:<key-id>.
 //	poc-keyprovider keygen <key-dir> <key-id>
 //	    Writes an X-Wing key pair for the pq mode, unless it exists.
+//	poc-keyprovider serve <kms-dir> <tls-dir> <address>
+//	    The kms mode as the ocicrypt gRPC KeyProviderService, over TLS 1.3
+//	    with a required client certificate: <tls-dir> holds server.crt,
+//	    server.key and ca.crt, the CA of the client certificates. Logs to
+//	    stdout, with the client certificate's common name.
 //
 // The protocol is JSON on stdin and stdout, field names from ocicrypt
-// keywrap/keyprovider/keyprovider.go. Every call appends one line to the log:
-// the operation, the key ID and the names of the decryption parameters
-// ocicrypt passed in, with a SHA-256 prefix of each private key, never key
-// material.
+// keywrap/keyprovider/keyprovider.go; in serve mode the same JSON travels as
+// the bytes field of the gRPC messages in utils/keyprovider/keyprovider.proto.
+// Every call appends one line to the log: the operation, the key ID and the
+// names of the decryption parameters ocicrypt passed in, with a SHA-256
+// prefix of each private key, never key material.
 package main
 
 import (
@@ -25,11 +31,17 @@ import (
 	"crypto/hpke"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -82,8 +94,11 @@ var modes = map[string]mode{
 var keyID = regexp.MustCompile(`^[a-z0-9-]+$`)
 
 func main() {
+	if len(os.Args) == 5 && os.Args[1] == "serve" {
+		fail(serve(os.Args[2], os.Args[3], os.Args[4]))
+	}
 	if len(os.Args) != 4 {
-		fail(errors.New("usage: poc-keyprovider kms|pq <key-dir> <log-file> | keygen <key-dir> <key-id>"))
+		fail(errors.New("usage: poc-keyprovider kms|pq <key-dir> <log-file> | keygen <key-dir> <key-id> | serve <kms-dir> <tls-dir> <address>"))
 	}
 	if os.Args[1] == "keygen" {
 		if err := keygen(os.Args[2], os.Args[3]); err != nil {
@@ -99,7 +114,7 @@ func main() {
 	if err := json.NewDecoder(os.Stdin).Decode(&in); err != nil {
 		fail(fmt.Errorf("protocol input: %w", err))
 	}
-	out, err := run(m, os.Args[2], os.Args[3], in)
+	out, err := run(m, os.Args[2], os.Args[3], "", in)
 	if err != nil {
 		fail(err)
 	}
@@ -108,7 +123,8 @@ func main() {
 	}
 }
 
-func run(m mode, dir, logFile string, in input) (any, error) {
+// run handles one protocol call; client names the caller in the log.
+func run(m mode, dir, logFile, client string, in input) (any, error) {
 	switch in.Op {
 	case "keywrap":
 		ids := in.KeyWrapParams.Ec.Parameters[m.name]
@@ -116,7 +132,7 @@ func run(m mode, dir, logFile string, in input) (any, error) {
 			return nil, fmt.Errorf("keywrap: exactly one key ID expected, provider:%s:<key-id>", m.name)
 		}
 		id := string(ids[0])
-		logCall(logFile, in.Op, id, nil)
+		logCall(logFile, client, in.Op, id, nil)
 		if !keyID.MatchString(id) {
 			return nil, fmt.Errorf("invalid key ID %q", id)
 		}
@@ -134,7 +150,7 @@ func run(m mode, dir, logFile string, in input) (any, error) {
 		if err := json.Unmarshal(in.KeyUnwrapParams.Annotation, &w); err != nil {
 			return nil, fmt.Errorf("keyunwrap: annotation: %w", err)
 		}
-		logCall(logFile, in.Op, w.KeyID, in.KeyUnwrapParams.Dc.Parameters)
+		logCall(logFile, client, in.Op, w.KeyID, in.KeyUnwrapParams.Dc.Parameters)
 		if !keyID.MatchString(w.KeyID) {
 			return nil, fmt.Errorf("invalid key ID %q", w.KeyID)
 		}
@@ -260,9 +276,104 @@ func readPEM(path, typ string) ([]byte, error) {
 	return block.Bytes, nil
 }
 
+// gRPC methods of the ocicrypt KeyProviderService and the protocol operation
+// each carries.
+var grpcOps = map[string]string{
+	"/keyprovider.KeyProviderService/WrapKey":   "keywrap",
+	"/keyprovider.KeyProviderService/UnWrapKey": "keyunwrap",
+}
+
+// serve runs the kms mode as a gRPC service. gRPC is HTTP/2 with
+// length-prefixed messages and the status in trailers; the request and
+// response messages each hold one bytes field, number 1, with the protocol
+// JSON. Handshake errors, such as a refused client certificate, are logged.
+func serve(dir, tlsDir, addr string) error {
+	cert, err := tls.LoadX509KeyPair(filepath.Join(tlsDir, "server.crt"), filepath.Join(tlsDir, "server.key"))
+	if err != nil {
+		return err
+	}
+	ca, err := os.ReadFile(filepath.Join(tlsDir, "ca.crt"))
+	if err != nil {
+		return err
+	}
+	clients := x509.NewCertPool()
+	if !clients.AppendCertsFromPEM(ca) {
+		return errors.New("ca.crt: no certificate")
+	}
+	srv := &http.Server{
+		Addr:     addr,
+		ErrorLog: log.New(os.Stdout, "", 0),
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			ClientCAs:    clients,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			MinVersion:   tls.VersionTLS13,
+		},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			op, ok := grpcOps[r.URL.Path]
+			if !ok || r.ProtoMajor != 2 || r.Method != http.MethodPost {
+				http.Error(w, "not a KeyProviderService call", http.StatusNotFound)
+				return
+			}
+			out, err := grpcCall(dir, op, r.TLS.PeerCertificates[0].Subject.CommonName, r.Body)
+			w.Header().Set("Content-Type", "application/grpc")
+			if err != nil {
+				// Trailers-only response: the status travels in the headers.
+				w.Header().Set("Grpc-Status", "13")
+				w.Header().Set("Grpc-Message", strings.ReplaceAll(err.Error(), "%", "%25"))
+				return
+			}
+			w.Header().Set("Trailer", "Grpc-Status")
+			_, _ = w.Write(out)
+			w.Header().Set("Grpc-Status", "0")
+		}),
+	}
+	log.SetOutput(os.Stdout)
+	log.Printf("serving the ocicrypt KeyProviderService on %s", addr)
+	return srv.ListenAndServeTLS("", "")
+}
+
+// grpcCall decodes one framed request message, runs the protocol operation
+// and returns the framed response message.
+func grpcCall(dir, op, client string, body io.Reader) ([]byte, error) {
+	frame, err := io.ReadAll(io.LimitReader(body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if len(frame) < 5 || frame[0] != 0 || int(binary.BigEndian.Uint32(frame[1:5])) != len(frame)-5 {
+		return nil, errors.New("expected one uncompressed gRPC message")
+	}
+	msg := frame[5:]
+	if len(msg) == 0 || msg[0] != 0x0a {
+		return nil, errors.New("expected field 1, bytes")
+	}
+	n, l := binary.Uvarint(msg[1:])
+	if l <= 0 || n != uint64(len(msg)-1-l) {
+		return nil, errors.New("malformed field 1")
+	}
+	var in input
+	if err := json.Unmarshal(msg[1+l:], &in); err != nil {
+		return nil, fmt.Errorf("protocol input: %w", err)
+	}
+	if in.Op != op {
+		return nil, fmt.Errorf("operation %q on the %s method", in.Op, op)
+	}
+	out, err := run(modes["kms"], dir, "/dev/stdout", "client="+client, in)
+	if err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	resp := binary.AppendUvarint([]byte{0x0a}, uint64(len(data)))
+	resp = append(resp, data...)
+	return append(binary.BigEndian.AppendUint32([]byte{0}, uint32(len(resp))), resp...), nil
+}
+
 // logCall records what ocicrypt handed to the provider. Private keys are
 // identified by a SHA-256 prefix only.
-func logCall(logFile, op, id string, params map[string][][]byte) {
+func logCall(logFile, client, op, id string, params map[string][][]byte) {
 	names := make([]string, 0, len(params))
 	for name, values := range params {
 		entry := fmt.Sprintf("%s=%d", name, len(values))
@@ -280,6 +391,9 @@ func logCall(logFile, op, id string, params map[string][][]byte) {
 		return
 	}
 	defer f.Close()
+	if client != "" {
+		op = client + " " + op
+	}
 	fmt.Fprintf(f, "%s kid=%s dc=[%s]\n", op, id, strings.Join(names, " "))
 }
 

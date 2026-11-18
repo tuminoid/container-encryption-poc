@@ -1,0 +1,15 @@
+# The TPM access broker for the software TPM: the packaged unit requires
+# /dev/tpm0. The broker virtualises the TPM's few object slots per client.
+[Unit]
+Description=TPM2 access broker for the POC software TPM
+Requires=swtpm.service
+After=swtpm.service
+
+[Service]
+Type=dbus
+BusName=com.intel.tss2.Tabrmd
+ExecStart=/usr/sbin/tpm2-abrmd --tcti=swtpm:host=127.0.0.1,port=2321
+User=tss
+
+[Install]
+WantedBy=multi-user.target

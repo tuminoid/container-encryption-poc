@@ -1,0 +1,2 @@
+pkcs11:
+  uri: pkcs11:token=poc;object=next;type=private?module-name=tpm2_pkcs11&pin-value=1234

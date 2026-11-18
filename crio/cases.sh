@@ -16,7 +16,15 @@ MODE="${4:-release}"
 KEYS=/etc/crio/keys
 fail=0
 
-# Only POC images and the POC test pod are touched.
+# The kubelet removes pods it did not create, including the crictl test pod.
+# Pause it for these cases; the control plane containers keep running.
+if systemctl is-active --quiet kubelet; then
+    sudo systemctl stop kubelet
+    trap 'sudo systemctl start kubelet' EXIT
+fi
+
+# Only POC images and the POC test pod are touched: the VM also runs a
+# kubeadm control plane on the same CRI-O.
 clear_images() {
     sudo crictl images | awk -v r="${R%%/*}/" 'index($1, r) == 1 {print $3}' |
         xargs -r sudo crictl rmi >/dev/null 2>&1
@@ -28,7 +36,7 @@ clear_pod() {
 # keys <file>...: exactly these files from /tmp/poc-keys in the key directory
 keys() {
     sudo mkdir -p "${KEYS}"
-    sudo rm -f "${KEYS}/enc.key" "${KEYS}/enc.crt" "${KEYS}/wrong.key" "${KEYS}/enc.yaml"
+    sudo rm -f "${KEYS}/enc.key" "${KEYS}/enc.crt" "${KEYS}/wrong.key" "${KEYS}/enc.yaml" "${KEYS}/tpm.yaml"
     for f in "$@"; do
         sudo install -m 600 "/tmp/poc-keys/${f}" "${KEYS}/${f}"
     done
@@ -98,6 +106,19 @@ if [[ "${MODE}" == distro ]]; then
     expect pkcs11-with-token "${R}:enc-pkcs11" ok
     expect dual-with-token "${R}:enc-dual" ok
     expect jwe-with-token-only "${R}:enc-jwe" fail "${NOKEY}"
+    echo "The same CRI-O decrypts with the key in the software TPM, through tpm2-pkcs11:"
+    sizes="$(for b in 2048 3072 4096; do
+        if sudo tpm2_testparms -T tabrmd:bus_type=system "rsa${b}" >/dev/null 2>&1; then echo "${b}"; fi
+    done | paste -sd,)"
+    if [[ "${sizes}" == 2048,3072 ]]; then
+        echo "[OK] TPM RSA sizes by tpm2_testparms: ${sizes}"
+    else
+        echo "[FAIL] TPM RSA sizes: ${sizes}"
+        fail=1
+    fi
+    keys tpm.yaml
+    expect pkcs11-with-tpm "${R}:enc-next" ok
+    expect jwe-with-tpm-only "${R}:enc-jwe" fail "${NOKEY}"
     clear_images
     exit "${fail}"
 fi

@@ -1,20 +1,21 @@
 # Image encryption with skopeo and ocicrypt: encrypt, inspect, decrypt,
-# negative cases, re-encryption, transport and a release as one OCI layout.
-# All images live in the shared local registry.
+# negative cases, re-encryption, transport and a release as one OCI layout,
+# encryption on promotion, and what an encrypted image reveals without the
+# key. All images live in the shared local registry.
 
 include ../common.mk
 
 .PHONY: all check-tools setup test encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 \
 	encrypt-dual encrypt-next encrypt-provider encrypt-pq multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
 	app-plain encrypt-layers layers-plain many-keys many-recipients \
-	chart-artifact chart-image artifacts rewrap layout
+	chart-artifact chart-image artifacts jwe-recipient scan rewrap layout promote
 
 all:
 	@echo "targets: test setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual"
 	@echo "         encrypt-next encrypt-provider encrypt-pq multi-recipient decrypt"
 	@echo "         decrypt-expect-fail transport transport-docker-archive"
 	@echo "         app-plain encrypt-layers layers-plain many-keys many-recipients"
-	@echo "         chart-artifact chart-image artifacts rewrap layout"
+	@echo "         chart-artifact chart-image artifacts jwe-recipient scan rewrap layout promote"
 
 # pkcs11 recipients are compiled out of skopeo builds without cgo.
 check-tools: check-base
@@ -29,9 +30,9 @@ check-tools: check-base
 setup: check-tools keys plain
 
 test: setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-next encrypt-provider encrypt-pq \
-	multi-recipient decrypt \
+	multi-recipient jwe-recipient decrypt \
 	decrypt-expect-fail transport transport-docker-archive encrypt-layers \
-	many-recipients artifacts rewrap layout
+	many-recipients artifacts scan rewrap layout promote
 	@echo "[OK] encrypt: all tests passed"
 
 encrypt-jwe: setup
@@ -63,7 +64,6 @@ encrypt-next: setup
 # Keyprovider recipient: ocicrypt runs the provider command to wrap and
 # unwrap the layer key, configured by OCICRYPT_KEYPROVIDER_CONFIG. The KMS
 # key ID is the only recipient material in the image.
-KEYPROVIDER_CONF := $(BUILD)/keyprovider.json
 encrypt-provider: export OCICRYPT_KEYPROVIDER_CONFIG := $(KEYPROVIDER_CONF)
 
 $(KEYPROVIDER_CONF): Makefile
@@ -134,6 +134,44 @@ multi-recipient: setup
 		skopeo copy -q $(TLS) --decryption-key $(KEYS)/$$k.key $(call REF,enc-multi) $(call REF,dec-multi-$$k); \
 		echo "[OK] enc-multi decrypts with $$k.key"; \
 	done
+
+# The jwe annotation is a JWE in general JSON serialization, one recipient
+# entry per public key.
+jwe-recipient: multi-recipient
+	@echo "FINDING: a jwe recipient entry does not identify its key:"
+	@skopeo inspect --raw --tls-verify=false $(call REF,enc-multi) | \
+		jq -r '.layers[0].annotations["org.opencontainers.image.enc.keys.jwe"] | @base64d | fromjson' > $(BUILD)/jwe.json
+	@r=$$(jq -c '[.recipients[].header]' $(BUILD)/jwe.json); p=$$(jq -r '.protected | @base64d' $(BUILD)/jwe.json); \
+	[ "$$r" = '[{"alg":"RSA-OAEP"},{"alg":"RSA-OAEP"}]' ] && [ "$$p" = '{"enc":"A256GCM"}' ] && \
+	jq -e '.unprotected == null and (.recipients | all(has("header") and (keys - ["header", "encrypted_key"] == [])))' \
+		$(BUILD)/jwe.json >/dev/null || { echo "[FAIL] jwe recipients: $$r, protected $$p"; exit 1; }; \
+	n=$$(jq '.recipients[0].encrypted_key | length * 3 / 4 | floor' $(BUILD)/jwe.json); \
+	echo "[OK] enc-multi: recipient headers $$r, protected $$p, no kid; a $$n-byte wrapped key, RSA $$((n * 8))"
+
+# Vulnerability scanning without the key. trivy builds the package inventory
+# that vulnerability matching runs on; the inventory alone needs no
+# vulnerability database, which changes daily. The cache starts empty.
+TRIVY_IMAGE := docker.io/aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+TRIVY_CACHE := $(BUILD)/trivy
+TRIVY = docker run --rm --network host --user "$$(id -u):$$(id -g)" -v $(TRIVY_CACHE):/cache $(TRIVY_IMAGE) \
+	image --cache-dir /cache --insecure --quiet --format cyclonedx $(REGISTRY)/$(REPO):$(1)
+TRIVY_PKGS := [.components[] | select(.type == "library") | .name] | sort | join(",")
+scan: encrypt-jwe encrypt-layers
+	@rm -rf $(TRIVY_CACHE)
+	@mkdir -p $(TRIVY_CACHE)
+	@echo "FINDING: trivy cannot analyse an encrypted layer, the scan fails:"
+	@for t in enc-jwe app-enc-top; do \
+		if $(call TRIVY,$$t) >/dev/null 2>$(BUILD)/trivy.err; then echo "[FAIL] trivy scanned $$t"; exit 1; fi; \
+		grep -q 'failed to extract the archive' $(BUILD)/trivy.err || { cat $(BUILD)/trivy.err; exit 1; }; \
+		echo "[OK] trivy on $$t: fails, failed to extract the archive"; \
+	done
+	@plain=$$($(call TRIVY,plain) 2>/dev/null | jq -r '$(TRIVY_PKGS)'); \
+	[ -n "$$plain" ] || { echo "[FAIL] no packages in the plaintext image"; exit 1; }; \
+	echo "FINDING: after a scan of the plaintext image, trivy reports its packages for the encrypted"; \
+	echo "         one: its layer cache is keyed by the diff IDs of the unencrypted image config:"; \
+	enc=$$($(call TRIVY,enc-jwe) 2>$(BUILD)/trivy.err | jq -r '$(TRIVY_PKGS)') || { cat $(BUILD)/trivy.err; exit 1; }; \
+	[ "$$enc" = "$$plain" ] || { echo "[FAIL] enc-jwe after plain: '$$enc'"; exit 1; }; \
+	echo "[OK] trivy on enc-jwe after plain: exit 0, the $$(tr ',' '\n' <<<"$$plain" | wc -l) alpine packages of the plaintext image"
 
 # Decrypted layers must be identical to the plaintext ones: compare the
 # uncompressed layer digests (diff_ids) from the image configs.
@@ -254,6 +292,38 @@ layout: encrypt-jwe encrypt-pkcs7 encrypt-layers
 		{ echo "[FAIL] alpine layer blobs: $$n"; exit 1; }; \
 	echo "[OK] the alpine layer is stored $(words $(LAYOUT_IMAGES)) times, encrypted in 3 images and plaintext in" \
 		"app-enc-top; every config names its diff ID $${base:0:19}..."
+
+# Promotion: the plaintext build output is copied into the release
+# repository and encrypted on the way, for the KMS key of the keyprovider;
+# then exported as an oci-archive and imported at the site. target/ runs the
+# site copy.
+BUILD_REPO := $(REGISTRY)/build/$(REPO)
+RELEASE_REPO := $(REGISTRY)/release/$(REPO)
+SITE_RELEASE := $(REGISTRY)/site/release
+promote: export OCICRYPT_KEYPROVIDER_CONFIG := $(KEYPROVIDER_CONF)
+promote: encrypt-provider
+	@skopeo inspect --tls-verify=false docker://$(BUILD_REPO):plain >/dev/null 2>&1 || \
+		skopeo copy -q $(TLS) $(call REF,plain) docker://$(BUILD_REPO):plain
+	@$(ASSERT) docker://$(RELEASE_REPO):flow provider.poc >/dev/null 2>&1 || \
+		skopeo copy -q $(TLS) --encryption-key provider:poc:$(KMS_KEY) \
+			docker://$(BUILD_REPO):plain docker://$(RELEASE_REPO):flow
+	@$(ASSERT) docker://$(RELEASE_REPO):flow provider.poc
+	@rm -f $(BUILD)/release.tar
+	@skopeo copy -q --src-tls-verify=false docker://$(RELEASE_REPO):flow oci-archive:$(BUILD)/release.tar:flow \
+		2>$(BUILD)/promote.err || { cat $(BUILD)/promote.err; exit 1; }
+	@skopeo copy -q --dest-tls-verify=false oci-archive:$(BUILD)/release.tar:flow docker://$(SITE_RELEASE):flow \
+		2>>$(BUILD)/promote.err || { cat $(BUILD)/promote.err; exit 1; }
+	@skopeo copy -q $(TLS) --decryption-key provider:poc docker://$(SITE_RELEASE):flow docker://$(REGISTRY)/site/dec:flow \
+		2>>$(BUILD)/promote.err || { cat $(BUILD)/promote.err; exit 1; }
+	@a=$$(skopeo inspect --tls-verify=false --format '{{.Digest}}' docker://$(RELEASE_REPO):flow); \
+	b=$$(skopeo inspect --tls-verify=false --format '{{.Digest}}' docker://$(SITE_RELEASE):flow); \
+	p=$$(skopeo inspect --tls-verify=false --format '{{.Digest}}' docker://$(BUILD_REPO):plain); \
+	[ -n "$$a" ] && [ "$$a" = "$$b" ] && [ "$$a" != "$$p" ] || { echo "[FAIL] release $$a, site $$b, build $$p"; exit 1; }; \
+	want=$$(skopeo inspect --config --tls-verify=false docker://$(BUILD_REPO):plain | jq -c .rootfs.diff_ids); \
+	have=$$(skopeo inspect --config --tls-verify=false docker://$(REGISTRY)/site/dec:flow | jq -c .rootfs.diff_ids); \
+	[ "$$have" = "$$want" ] || { echo "[FAIL] site copy decrypts to other layers"; exit 1; }; \
+	echo "[OK] release encrypted on promotion, $${a:0:19}...; exported and imported with the digest kept," \
+		"decrypts to the build layers"
 
 # Two-layer product image, app/Dockerfile: the pinned public alpine base plus
 # one product layer. Built and pushed with docker once; the push keeps the
