@@ -224,9 +224,10 @@ make clean          # deletes the clusters, VMs, registry, keys/ and build/
    need no such setting, and a real HSM keeps the SHA-256 default.
 1. A new key period works at an HSM site without the image key ever being in
    plaintext there: the token generates an import key pair, the issuer wraps
-   the next period's key to it (an AES-256 transport key under RSA, the key
-   under AES key wrap with padding, RFC 5649), and the token unwraps it. With
-   a `pkcs11:` URI per period the node runs both periods' releases.
+   the next period's key to it (an AES-256 transport key under RSA PKCS#1
+   v1.5, the key under AES key wrap with padding, RFC 5649), and the token
+   unwraps it. With a `pkcs11:` URI per period the node runs both periods'
+   releases.
    Destroying the old key in the token retires the old release, while the
    new one keeps running with the old URI file still in place.
 1. The key can stay in the node's TPM. A software TPM, swtpm, serves as
@@ -270,11 +271,14 @@ make clean          # deletes the clusters, VMs, registry, keys/ and build/
    fallback to the local pull path.
 1. The keyprovider also runs as a gRPC key service, the ocicrypt
    `KeyProviderService`, over TLS 1.3 with a required client certificate,
-   once as a Deployment behind a Service with a fixed cluster IP and once
-   as a host network DaemonSet serving its own node on `127.0.0.1`. The
-   node holds the client certificate and the keyprovider configuration,
-   no image key, and decrypts on both runtimes; the service logs one
-   unwrap per layer, with the client's certificate name and the key ID.
+   once as a Deployment on the control plane behind a Service with a fixed
+   cluster IP, and once as a host network DaemonSet serving its own node on
+   `127.0.0.1`. With the Deployment the decrypting node holds the client
+   certificate and the keyprovider configuration, no image key or KMS key,
+   and decrypts on both runtimes; the service logs one unwrap per layer,
+   with the client's certificate name and the key ID. The DaemonSet mounts
+   the KMS key on the node it serves, so it shows the local transport only,
+   and runs there only for its own cases.
    With the service down a pull fails, while a cached image still starts.
    A client certificate from another CA is refused in the handshake. The
    service reads the KMS key from a Kubernetes Secret: without encryption
@@ -282,17 +286,19 @@ make clean          # deletes the clusters, VMs, registry, keys/ and build/
    stores it in plaintext, and anyone who reads etcd, its backups or the
    Secret through the API holds the key. A KMS provider for encryption at
    rest, RBAC limited to the service account, and etcd access control
-   protect it; the node does not need it at all.
+   protect it.
 1. Encryption-only admission is expressible: a Kyverno
    ImageValidatingPolicy reads the manifest with `getImageData` and
    requires every layer media type to end in `+encrypted`. It admits the
    release, by digest on containerd and by tag on CRI-O, and denies a
-   plaintext image and an image with a public base layer. The policy schema
-   requires an attestor although no rule verifies a signature, so the
-   policy declares one it never uses, and turns `required` off, or Kyverno
-   denies every image the policy verifies no signature for. It cannot cover
-   the namespace of the node setup and the key service, whose images must
-   run before any key is in place.
+   plaintext image, an image with a public base layer, and a plaintext init
+   or ephemeral container. Its image glob must match every image: Kyverno
+   evaluates only the images it matches, and admits the rest unchecked. The
+   policy schema requires an attestor although no rule verifies a
+   signature, so the policy declares one it never uses, and turns
+   `required` off, or Kyverno denies every image the policy verifies no
+   signature for. It cannot cover the namespace of the node setup and the
+   key service, whose images must run before any key is in place.
 1. Without the key a scanner sees nothing: trivy fails on an encrypted
    layer. Its cache, though, is keyed by the diff IDs in the image config,
    which stays unencrypted, so after a scan of the plaintext image trivy
@@ -308,11 +314,11 @@ the test.
 
 | Finding | Where |
 | -- | -- |
-| containerd's Transfer Service pull path, the default since 2.1, does not decrypt, though the node has the key: `could not UnmarshalAny() the decrypt data`, or, varying between pulls, the empty-stream diff ID mismatch. Decryption works only on the local pull path. kind falls back to it because it sets `discard_unpacked_layers = true`; elsewhere set `use_local_image_pull = true`, which takes effect only in a version 3 or later config; in a version 2 file it is silently ignored | `k8s` `decrypt-tests`, `transfer` and `local` nodes |
+| containerd's Transfer Service pull path, the default since 2.1, does not decrypt, though the node has the key: `could not UnmarshalAny() the decrypt data`, or, varying between pulls, the empty-stream diff ID mismatch. Decryption works only on the local pull path. kind falls back to it because it sets `discard_unpacked_layers = true`; elsewhere set `use_local_image_pull = true`, which takes effect only in a version 3 or later config; in a version 2 file it is silently ignored (observed while building, not a test) | `k8s` `decrypt-tests`, `transfer` and `local` nodes |
 | A node without the key runs an encrypted image when it already has the identical plaintext layers: unpack is skipped by diff ID and no decryption happens | `k8s` `decrypt-tests`, `dedup` node |
 | A cached, decrypted image keeps running after the key is removed from the node | `k8s` `cached-image` |
 | Unpacked layers are plaintext in the node snapshotter | `k8s` `plaintext-at-rest` |
-| Without a usable key the pull error varies: decoder error, or a diff ID mismatch on an empty stream (`sha256:e3b0c442...`) | `k8s` `decrypt-tests` |
+| Without a usable key the pull error varies: decoder error, or a diff ID mismatch on an empty stream (`sha256:e3b0c442...`) | `k8s` `decrypt-tests`, accepting either, so a fix fails no test |
 | The recipient count of every layer is readable from the manifest without any key | `encrypt` `many-recipients` |
 | Past 4 MiB, here 450 recipients on ten layers, `registry:3` refuses the manifest: `manifest invalid`, `http: request body too large` in the registry log | `encrypt` `many-recipients` |
 | skopeo refuses to encrypt a Helm chart artifact: `encryption specified but no counterpart for mediatype: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"`; nothing is stored | `encrypt` `artifacts` |
@@ -328,19 +334,20 @@ the test.
 | CRI-O, unlike containerd, decrypts even when the plaintext layers are present, so a node without the key cannot run the image | `crio` |
 | On CRI-O too, a cached decrypted image runs without the key and layers are plaintext in storage | `crio` |
 | CRI-O rejects symlinked key files | `crio` |
-| SoftHSM2 2.6.1 cannot unwrap a wrapped RSA 4096 private key: `CKR_GENERAL_ERROR`; RSA 3072 unwraps. The image key of the next period is RSA 3072, while `enc.key`, RSA 4096, is imported into the token in plaintext | `k8s` `key-period-tests` |
+| A wrapped RSA 4096 private key cannot be imported with OpenSC `pkcs11-tool` 0.26: its unwrap reads at most 2048 bytes, the wrapped key is 2384, and SoftHSM2 refuses the truncated input with `CKR_GENERAL_ERROR`; RSA 3072, 1808 bytes, unwraps. Fixed in OpenSC [#3696](https://github.com/OpenSC/OpenSC/pull/3696), not in 0.26 or 0.27. The image key of the next period is RSA 3072, while `enc.key`, RSA 4096, is imported into the token in plaintext | `k8s` `key-period-tests` |
 | Without a readable `OCICRYPT_CONFIG` file, a PKCS#11 key file in the keys directory breaks all decryption on the node, key files included: `No ocicrypt config file was found`. The `/etc/ocicrypt-pkcs11.conf` named in the ocicrypt source comment is not read | `k8s` `hsm-tests` |
 | The software TPM, swtpm 0.7.1 on Debian and 0.10.2 on Arch Linux, takes RSA 2048 and 3072, not RSA 4096: `tpm2_testparms rsa4096` fails on both, and on Debian `tpm2_import` of a key duplicated to it fails with `value is out of range`. The TPM nodes hold the next period's RSA 3072 key | `k8s` `tpm-tests`; `tpm2_testparms` also `crio` `distro-tests` |
 | ocicrypt hands a keyprovider every private key file in the node key directory (`privkeys`), so a KMS provider receives the node's local keys on every unwrap | `k8s` `provider-tests` |
-| A private key ocicrypt does not know, here an X-Wing key, in the node key directory breaks all decryption on the node: `Unknown decryption key type`. Post-quantum keys cannot use the standard key file delivery path | `k8s` `pq-tests`, `crio` |
+| A private key ocicrypt does not know, here an X-Wing key, in the node key directory breaks all decryption on the node: `Unknown decryption key type`; on CRI-O, which reads the key directory on every pull, plaintext images fail too. Post-quantum keys cannot use the standard key file delivery path | `k8s` `pq-tests`, `crio` |
 | The CRI-O release binary is statically linked and cannot load a PKCS#11 module: `Please check module path`. The Arch Linux package of the same version, dynamically linked, decrypts with the same key file and configuration | `crio` `runtime-tests`, `distro-tests` |
 | CRI-O before 1.37 cannot use a PKCS#11 key file at all, however it is linked: ocicrypt before 1.3.1 sorts it as a plain private key, so the PKCS#11 unwrapper is never tried and the pull fails with `missing private key`. Fedora 44 packages CRI-O 1.32.0 | Checked by hand on Fedora 44, not a test; ocicrypt [#139](https://github.com/containers/ocicrypt/pull/139) |
 | A stock node cannot decrypt: containerd has no stream processor for encrypted layers, `failed to get stream processor`; CRI-O without a key or a key service fails with `missing private key` | `target` `node-setup-tests` |
 | A client certificate from a CA the key service does not trust is never sent: the Go TLS client offers only certificates issued by the CAs the server names, so the server logs `client didn't provide a certificate` and the pull fails. Presented by `openssl s_client`, the service refuses it: `certificate signed by unknown authority` | `target` `key-service-tests` |
 | ocicrypt sends the remote key service every private key file on the node too, as the keyprovider command: the service received both key files, over the network | `target` `key-service-tests` |
 | The key service's KMS key, a Kubernetes Secret, is stored in plaintext in etcd when the API server has no encryption at rest configured, the kubeadm and kind default | `target` `secret-at-rest` |
-| An ImageValidatingPolicy without an attestor is refused, `spec.attestors: Required value`, even when no rule verifies a signature: an encryption-only policy declares an attestor it never uses, and sets `required: false`, or it denies every image with `no policy performed a signature or attestation check on it` (observed while building, not a test) | `target` `encrypted-only-tests` |
-| A policy requiring every layer to be `+encrypted` denies a plaintext image, an image with a public base layer, and the node setup image that must run before any key is in place | `target` `encrypted-only-tests` |
+| An ImageValidatingPolicy without an attestor is refused, `spec.attestors: Required value`, even when no rule verifies a signature: an encryption-only policy declares an attestor it never uses, and sets `required: false`, or it denies every image with `no policy performed a signature or attestation check on it` (the attestor tested, `required` observed while building) | `target` `encrypted-only-tests` |
+| An ImageValidatingPolicy matching `pods/ephemeralcontainers` never turns ready unless background evaluation is off: the Kyverno reports controller cannot list the subresource | Observed while building, not a test |
+| A policy requiring every layer to be `+encrypted` denies a plaintext image, an image with a public base layer, a plaintext init or ephemeral container, and the node setup image that must run before any key is in place | `target` `encrypted-only-tests` |
 
 ## How it is built
 

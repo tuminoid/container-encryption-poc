@@ -8,7 +8,8 @@
 #
 # The transport key is wrapped with RSA PKCS#1 v1.5: pkcs11-tool 0.26 sends no
 # OAEP parameters on unwrap, which SoftHSM2 rejects. A real HSM takes both in
-# one step, CKM_RSA_AES_KEY_WRAP, which SoftHSM2 2.6 lacks.
+# one step, CKM_RSA_AES_KEY_WRAP, which SoftHSM2 2.6 lacks. pkcs11-tool 0.26
+# cannot unwrap an RSA 4096 key, see key-period-tests in the Makefile.
 #
 # usage: hsm-deliver.sh <node> <pin> <private key file> <label> <id>
 #   Does nothing when the token already holds a private key <label>.

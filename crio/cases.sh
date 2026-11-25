@@ -129,12 +129,14 @@ expect many-100-key-last "${R}:enc-many-100" ok
 keys enc.key enc.crt
 expect pkcs7-with-key-and-cert "${R}:enc-pkcs7" ok
 keys enc.key
+echo "FINDING: pkcs7 decryption needs the recipient certificate next to the private key:"
 expect pkcs7-without-cert "${R}:enc-pkcs7" fail "${NOKEY}"
 keys wrong.key
 expect jwe-wrong-key "${R}:enc-jwe" fail "${NOKEY}"
 keys
 expect jwe-no-key "${R}:enc-jwe" fail "${NOKEY}"
 sudo ln -s /tmp/poc-keys/enc.key "${KEYS}/enc.key"
+echo "FINDING: CRI-O rejects a symlinked key file:"
 expect jwe-symlinked-key "${R}:enc-jwe" fail 'symbolic links not supported'
 
 echo "FINDING: CRI-O cannot pull an encrypted image by digest:"
@@ -192,10 +194,12 @@ sudo install -m 600 /tmp/poc-keys/pq.key /etc/poc-pq/image-pq.key
 expect pq-no-key-file "${R}:enc-pq" ok
 sudo rm -f /etc/poc-pq/image-pq.key
 expect pq-key-removed "${R}:enc-pq" fail 'image-pq.key: no such file'
-echo "FINDING: on CRI-O too, an X-Wing key in the key directory breaks all decryption:"
+echo "FINDING: on CRI-O too, an X-Wing key in the key directory breaks all pulls,"
+echo "         plaintext images included:"
 keys enc.key
 sudo install -m 600 /tmp/poc-keys/pq.key "${KEYS}/image-pq.key"
 expect jwe-with-pq-key-file "${R}:enc-jwe" fail 'Unknown decryption key type'
+expect plain-with-pq-key-file "${R}:plain" fail 'Unknown decryption key type'
 sudo rm -f "${KEYS}/image-pq.key"
 
 clear_images

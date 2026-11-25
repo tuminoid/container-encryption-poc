@@ -11,7 +11,7 @@ Signing is out of scope here; see the README.
 | Role | Holds | Does |
 | -- | -- | -- |
 | Key issuer | Image key pairs, one per product and key period | Publishes the public key to build pipelines; delivers the private key to entitled sites only |
-| Build pipeline | Public image key | Builds, encrypts, asserts, packages |
+| Build pipeline | Public image key, or wrap access to a KMS key | Builds, encrypts, asserts, packages |
 | Transport | Encrypted images | Registry copy or OCI layout archive; never a key |
 | Site delivery | Site import key, in the site HSM or TPM, or a delivery key pair | Receives the image key wrapped to it, once per key period |
 | Site operations | Node configuration | Runs the node-setup DaemonSet that installs decryption and places the key file, `pkcs11:` URI or key service configuration |
@@ -39,7 +39,7 @@ sequenceDiagram
     participant O as Site operations
     participant A as Admission
     participant N as Node runtime
-    I->>B: public image key
+    I->>B: public image key, or KMS wrap access
     B->>B: build, encrypt on promotion, assert +encrypted
     B->>T: registry copy or OCI layout
     S->>I: site import public key
@@ -55,7 +55,7 @@ sequenceDiagram
 | Step | Simulated by |
 | -- | -- |
 | Issue image keys | `scripts/genkeys.sh`: key files stand in for the issuer |
-| Encrypt with the public key only, assert | `encrypt` `encrypt-*`, `scripts/assert-encrypted.sh` |
+| Encrypt with the public key or a KMS key, assert | `encrypt` `encrypt-*`, `scripts/assert-encrypted.sh` |
 | Encrypt on promotion into the release repository | `encrypt` `promote` |
 | Transport, connected or as an archive | `encrypt` `transport`, `layout`, `promote` |
 | Deliver the image key wrapped into the site HSM or TPM | `k8s/hsm-deliver.sh`, `k8s/tpm-deliver.sh`, `k8s` `key-period-tests`, `tpm-tests` |
@@ -81,6 +81,9 @@ sequenceDiagram
 ## Not covered
 
 1. The issuer is key files, not a KMS or PKI service.
+1. A KMS that grants wrap and unwrap separately: the simulated KMS is one
+   key file, so `encrypt` `promote` and the key service hold the same key.
+1. Per-node key service client certificates: all nodes share one.
 1. Entitlement, authentication and audit of the delivery channel.
 1. A real HSM or TPM: SoftHSM2 and swtpm stand in, with their limits
    recorded as findings.

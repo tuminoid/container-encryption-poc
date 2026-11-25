@@ -6,7 +6,7 @@
 #   pullfail  pod must fail its image pull; the kubelet event message must
 #             match regex when given
 #
-# The pod is recreated on every run, so the check is repeatable. KUBE_CONTEXT
+# The pod is recreated on every run, so the check is repeatable. KUBECONFIG
 # selects the cluster, NAMESPACE the namespace, default "default".
 
 set -eu
@@ -17,7 +17,7 @@ KEY="${3:?poc-key}"
 EXPECT="${4:?running|pullfail}"
 REGEX="${5:-}"
 POLICY="${6:-IfNotPresent}"
-k() { kubectl --context "${KUBE_CONTEXT:?}" -n "${NAMESPACE:-default}" "$@"; }
+k() { kubectl --kubeconfig "${KUBECONFIG:?}" -n "${NAMESPACE:-default}" "$@"; }
 
 k delete pod "${NAME}" --ignore-not-found --now --wait=true >/dev/null
 k run "${NAME}" --image "${IMAGE}" --restart=Never \

@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
 # Print a Kyverno ImageValidatingPolicy that admits pods of one namespace
-# only when every layer media type of every container image ends in
-# +encrypted, read from the registry with getImageData.
+# only when every layer media type of every image, of containers, init and
+# ephemeral containers, ends in +encrypted, read from the registry with
+# getImageData. The images variable holds only the images matchImageReferences
+# matches, so the glob matches all of them.
 #
-# usage: policy.sh <namespace> <image glob> [attestor]
+# usage: policy.sh <namespace> [attestor]
 #   attestor  none leaves the attestor out, which the schema refuses
 #
 # The schema requires an attestor, though no rule verifies a signature: the
 # policy declares one it never uses. required is off, or Kyverno denies every
 # image the policy verifies no signature for, "no policy performed a
 # signature or attestation check on it"; the digest settings are off, as
-# CRI-O cannot decrypt an image referenced by digest.
+# CRI-O cannot decrypt an image referenced by digest. Background evaluation
+# is off: the policy is for admission, and with it on the policy never turns
+# ready, as the Kyverno reports controller cannot list
+# pods/ephemeralcontainers.
 
 set -eu
 
 NS="${1:?namespace}"
-GLOB="${2:?image glob}"
 
 cat <<EOT
 apiVersion: policies.kyverno.io/v1beta1
@@ -27,6 +31,9 @@ spec:
     timeoutSeconds: 30
   failurePolicy: Fail
   validationActions: [Deny]
+  evaluation:
+    background:
+      enabled: false
   matchConstraints:
     namespaceSelector:
       matchLabels:
@@ -35,14 +42,14 @@ spec:
     - apiGroups: [""]
       apiVersions: [v1]
       operations: [CREATE, UPDATE]
-      resources: [pods]
+      resources: [pods, pods/ephemeralcontainers]
   matchImageReferences:
-  - glob: "${GLOB}"
+  - glob: "*"
   credentials:
     allowInsecureRegistry: true
   validations:
   - expression: >-
-      images.containers.all(image,
+      (images.containers + images.initContainers + images.ephemeralContainers).all(image,
       getImageData(image).manifest.layers.all(l, l.mediaType.endsWith('+encrypted')))
     message: not every image layer is encrypted
   validationConfigurations:
@@ -50,7 +57,7 @@ spec:
     mutateDigest: false
     verifyDigest: false
 EOT
-[[ "${3:-}" != none ]] || exit 0
+[[ "${2:-}" != none ]] || exit 0
 cat <<EOT
   attestors:
   - name: unused

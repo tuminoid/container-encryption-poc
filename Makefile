@@ -30,7 +30,7 @@ target:
 lint:
 	$(call require,shellcheck,sudo apt install shellcheck)
 	$(call require,markdownlint-cli2,https://github.com/DavidAnson/markdownlint-cli2#install)
-	shellcheck scripts/*.sh k8s/*.sh crio/*.sh target/*.sh
+	shellcheck scripts/*.sh encrypt/*.sh k8s/*.sh crio/*.sh target/*.sh
 	@test -z "$$(gofmt -l keyprovider)" || { gofmt -l keyprovider; exit 1; }
 	cd keyprovider && go vet ./...
 	markdownlint-cli2 "**/*.md"

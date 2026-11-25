@@ -98,7 +98,7 @@ check-base:
 	$(call require,docker,https://docs.docker.com/engine/install/)
 	$(call require,jq,sudo apt install jq)
 	$(call require,openssl,sudo apt install openssl)
-	$(call require,skopeo,go install -tags "containers_image_openpgp exclude_graphdriver_btrfs" go.podman.io/skopeo/cmd/skopeo@v$(SKOPEO_MIN))
+	$(call require,skopeo,CGO_ENABLED=1 go install -tags "containers_image_openpgp exclude_graphdriver_btrfs" go.podman.io/skopeo/cmd/skopeo@v$(SKOPEO_MIN))
 	$(call min-version,skopeo,$(shell skopeo --version 2>/dev/null | awk '{print $$3}'),$(SKOPEO_MIN))
 
 # A stopped registry is restarted, never replaced: it holds the encrypted

@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# The checks of encrypt/, one function per check; the Makefile makes the
+# images first and runs a check by name. A check prints an [OK] line per
+# assertion and a FINDING: line before the behaviour it asserts, and stops
+# with [FAIL] at the first assertion that does not hold.
+#
+# usage: cases.sh <check>
+#
+# environment, exported by the Makefile: REGISTRY, REPO, REGISTRY_NAME,
+#   KEYS, BUILD, ASSERT, PROVIDER, PQ_CONF, PQ_WRONG, PQ_KEY, BUILD_REPO,
+#   RELEASE_REPO, SITE_RELEASE, CHART_REF, CHART_LAYER
+
+set -euo pipefail
+
+: "${REGISTRY:?}" "${REPO:?}" "${REGISTRY_NAME:?}" "${KEYS:?}" "${BUILD:?}" "${ASSERT:?}" \
+    "${PROVIDER:?}" "${PQ_CONF:?}" "${PQ_WRONG:?}" "${PQ_KEY:?}" "${BUILD_REPO:?}" "${RELEASE_REPO:?}" \
+    "${SITE_RELEASE:?}" "${CHART_REF:?}" "${CHART_LAYER:?}"
+TLS=(--src-tls-verify=false --dest-tls-verify=false)
+ERR=
+
+ok() { echo "[OK] $*"; }
+fail() {
+    echo "[FAIL] $*"
+    exit 1
+}
+# ref <tag>: an image in the POC repository
+ref() { echo "docker://${REGISTRY}/${REPO}:$1"; }
+copy() { skopeo copy -q "${TLS[@]}" "$@"; }
+digest() { skopeo inspect --tls-verify=false --format '{{.Digest}}' "$1"; }
+manifest() { skopeo inspect --raw --tls-verify=false "$1"; }
+diff_ids() { skopeo inspect --config --tls-verify=false "$1" | jq -c .rootfs.diff_ids; }
+blobs() { manifest "$1" | jq -c '[.layers[].digest]'; }
+stored() { manifest "$1" >/dev/null 2>&1; }
+# same_layers <decrypted> <plaintext>: the uncompressed layers are identical
+same_layers() { [[ "$(diff_ids "$1")" == "$(diff_ids "$2")" ]]; }
+# refused <pattern> <command...>: the command fails with the pattern, a
+# basic regular expression, in its error output, which is left in ERR
+refused() {
+    local pattern="$1"
+    shift
+    if ERR="$("$@" 2>&1 >/dev/null)"; then fail "succeeded: $*"; fi
+    grep -q "${pattern}" <<<"${ERR}" || fail "unexpected error: ${ERR}"
+}
+# message: the message of a skopeo error in ERR
+message() { sed 's/.*msg="//; s/"$//' <<<"${ERR}"; }
+
+# Round trip through the provider, then a KMS outage at build time: skopeo
+# must fail rather than push an image, encrypted or not.
+provider() {
+    copy --decryption-key provider:poc "$(ref enc-provider)" "$(ref dec-provider)"
+    same_layers "$(ref dec-provider)" "$(ref plain)" || fail "dec-provider differs from plaintext"
+    ok "dec-provider matches plaintext layers"
+    refused 'KMS unavailable' copy --encryption-key provider:poc:absent "$(ref plain)" "$(ref enc-provider-nokms)"
+    ! stored "$(ref enc-provider-nokms)" || fail "an image was pushed despite the KMS outage"
+    ok "KMS unavailable at encryption: skopeo fails, nothing pushed"
+}
+
+# The node configuration decrypts with the X-Wing private key; another key
+# pair with the same ID, and the RSA key, do not.
+pq() {
+    "${PROVIDER}" keygen "${PQ_WRONG}" "${PQ_KEY}"
+    OCICRYPT_KEYPROVIDER_CONFIG="${PQ_CONF}/node.json" \
+        copy --decryption-key provider:pq "$(ref enc-pq)" "$(ref dec-pq)"
+    same_layers "$(ref dec-pq)" "$(ref plain)" || fail "dec-pq differs from plaintext"
+    ok "dec-pq matches plaintext layers, encrypted with the public key only"
+    refused 'message authentication failed' env OCICRYPT_KEYPROVIDER_CONFIG="${PQ_CONF}/wrong.json" \
+        skopeo copy -q "${TLS[@]}" --decryption-key provider:pq "$(ref enc-pq)" "$(ref dec-pq-wrong)"
+    ok "enc-pq: wrong X-Wing key rejected, HPKE authentication fails"
+    refused 'missing private key' env -u OCICRYPT_KEYPROVIDER_CONFIG \
+        skopeo copy -q "${TLS[@]}" --decryption-key "${KEYS}/enc.key" "$(ref enc-pq)" "$(ref dec-pq-rsa)"
+    ok "enc-pq: the RSA key cannot decrypt it"
+}
+
+# enc-pq-jwe has a jwe recipient next to the pq one.
+pq_jwe() {
+    env -u OCICRYPT_KEYPROVIDER_CONFIG \
+        skopeo copy -q "${TLS[@]}" --decryption-key "${KEYS}/enc.key" "$(ref enc-pq-jwe)" "$(ref dec-pq-jwe)"
+    ok "enc-pq-jwe decrypted with enc.key only"
+}
+
+multi_recipient() {
+    local k
+    for k in enc alt; do
+        copy --decryption-key "${KEYS}/${k}.key" "$(ref enc-multi)" "$(ref "dec-multi-${k}")"
+        ok "enc-multi decrypts with ${k}.key"
+    done
+}
+
+# The jwe annotation is a JWE in general JSON serialization, one recipient
+# entry per public key.
+jwe_recipient() {
+    local jwe="${BUILD}/jwe.json" headers protected bytes
+    echo "FINDING: a jwe recipient entry does not identify its key:"
+    manifest "$(ref enc-multi)" |
+        jq -r '.layers[0].annotations["org.opencontainers.image.enc.keys.jwe"] | @base64d | fromjson' >"${jwe}"
+    headers="$(jq -c '[.recipients[].header]' "${jwe}")"
+    protected="$(jq -r '.protected | @base64d' "${jwe}")"
+    # Only the algorithm and the wrapped key: no unprotected header, no kid.
+    if [[ "${headers}" != '[{"alg":"RSA-OAEP"},{"alg":"RSA-OAEP"}]' || "${protected}" != '{"enc":"A256GCM"}' ]] ||
+        ! jq -e '.unprotected == null and
+            (.recipients | all(keys == ["encrypted_key", "header"]))' "${jwe}" >/dev/null; then
+        fail "jwe recipients: ${headers}, protected ${protected}"
+    fi
+    bytes="$(jq '.recipients[0].encrypted_key | length * 3 / 4 | floor' "${jwe}")"
+    ok "enc-multi: recipient headers ${headers}, protected ${protected}, no kid;" \
+        "a ${bytes}-byte wrapped key, RSA $((bytes * 8))"
+}
+
+# Vulnerability scanning without the key. trivy builds the package inventory
+# that vulnerability matching runs on; the inventory alone needs no
+# vulnerability database, which changes daily. The cache starts empty.
+TRIVY_IMAGE=docker.io/aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+trivy() {
+    docker run --rm --network host --user "$(id -u):$(id -g)" -v "${BUILD}/trivy:/cache" "${TRIVY_IMAGE}" \
+        image --cache-dir /cache --insecure --quiet --format cyclonedx "${REGISTRY}/${REPO}:$1"
+}
+packages() { jq -r '[.components[] | select(.type == "library") | .name] | sort | join(",")'; }
+
+scan() {
+    local t plain enc
+    rm -rf "${BUILD}/trivy"
+    mkdir -p "${BUILD}/trivy"
+    echo "FINDING: trivy cannot analyse an encrypted layer, the scan fails:"
+    for t in enc-jwe app-enc-top; do
+        refused 'failed to extract the archive' trivy "${t}"
+        ok "trivy on ${t}: fails, failed to extract the archive"
+    done
+    plain="$(trivy plain 2>/dev/null | packages)"
+    [[ -n "${plain}" ]] || fail "no packages in the plaintext image"
+    echo "FINDING: after a scan of the plaintext image, trivy reports its packages for the encrypted"
+    echo "         one: its layer cache is keyed by the diff IDs of the unencrypted image config:"
+    enc="$(trivy enc-jwe 2>/dev/null | packages)"
+    [[ "${enc}" == "${plain}" ]] || fail "enc-jwe after plain: '${enc}'"
+    ok "trivy on enc-jwe after plain: exit 0, the $(tr ',' '\n' <<<"${plain}" | wc -l) alpine packages" \
+        "of the plaintext image"
+}
+
+# pkcs7 unwrap needs the certificate next to the private key.
+decrypt() {
+    local t
+    copy --decryption-key "${KEYS}/enc.key" "$(ref enc-jwe)" "$(ref dec-jwe)"
+    copy --decryption-key "${KEYS}/enc.key" --decryption-key "${KEYS}/enc.crt" "$(ref enc-pkcs7)" "$(ref dec-pkcs7)"
+    for t in dec-jwe dec-pkcs7; do
+        same_layers "$(ref "${t}")" "$(ref plain)" || fail "${t} differs from plaintext"
+        ok "${t} matches plaintext layers"
+    done
+}
+
+# Wrong key: skopeo fails. No key: skopeo copies the image still encrypted,
+# which is the documented behaviour.
+decrypt_expect_fail() {
+    refused . copy --decryption-key "${KEYS}/wrong.key" "$(ref enc-jwe)" "$(ref dec-wrong)"
+    ok "wrong key rejected"
+    copy "$(ref enc-jwe)" "$(ref copy-nokey)"
+    "${ASSERT}" "$(ref copy-nokey)" jwe >/dev/null
+    ok "copy without key stays encrypted"
+}
+
+# Disconnected hand-off: registry, oci-archive, another repository. The
+# manifest digest must survive, or references by digest break.
+transport() {
+    local tar="${BUILD}/enc-jwe.oci.tar" moved="docker://${REGISTRY}/transported:enc-jwe"
+    rm -f "${tar}"
+    copy "$(ref enc-jwe)" "oci-archive:${tar}:enc-jwe"
+    copy "oci-archive:${tar}:enc-jwe" "${moved}"
+    [[ "$(digest "$(ref enc-jwe)")" == "$(digest "${moved}")" ]] || fail "digest changed in transport"
+    ok "oci-archive transport keeps digest $(digest "${moved}")"
+    "${ASSERT}" "${moved}" jwe
+}
+
+# docker-archive has no place for encrypted media types or annotations.
+transport_docker_archive() {
+    rm -f "${BUILD}/enc-jwe.docker.tar"
+    refused 'encryption required' copy "$(ref enc-jwe)" "docker-archive:${BUILD}/enc-jwe.docker.tar:enc-jwe"
+    ok "docker-archive refused: $(message)"
+}
+
+rewrap() {
+    echo "FINDING: skopeo cannot add a recipient to an encrypted image:"
+    refused 'cannot be specified together' copy --decryption-key "${KEYS}/enc.key" \
+        --encryption-key "jwe:${KEYS}/alt.pub" "$(ref enc-jwe)" "$(ref enc-rewrap-inplace)"
+    ok "in-place re-wrap refused: $(message)"
+}
+
+# enc-rewrap: enc-jwe decrypted and encrypted again for two recipients
+rewrap_new() {
+    local a b
+    a="$(digest "$(ref enc-jwe)")"
+    b="$(digest "$(ref enc-rewrap)")"
+    [[ -n "${a}" && -n "${b}" && "${a}" != "${b}" ]] || fail "new recipients kept the digest"
+    [[ "$(blobs "$(ref enc-jwe)")" != "$(blobs "$(ref enc-rewrap)")" ]] || fail "re-encryption kept the layer blobs"
+    ok "new recipients: new layer blobs, digest ${a} -> ${b}"
+}
+
+# A release of several encrypted images in one OCI layout, archived with tar
+# and loaded into another repository, as a site would: skopeo reads each
+# image from the tar by name, while writing to an oci-archive replaces it.
+# skopeo warns about the compression of encrypted blobs; the warnings go to
+# layout.err.
+LAYOUT_IMAGES=(enc-jwe enc-pkcs7 app-enc-all app-enc-top)
+layout() {
+    local dir="${BUILD}/layout" site="docker://${REGISTRY}/site/${REPO}" t plain names base pub copies
+    lcopy() { skopeo copy -q --multi-arch all "${TLS[@]}" "$@" 2>>"${dir}/layout.err" || fail "$(cat "${dir}/layout.err")"; }
+    rm -rf "${dir}"
+    mkdir -p "${dir}"
+
+    echo "FINDING: every copy to an oci-archive destination replaces the archive:"
+    for t in enc-jwe app-enc-all; do lcopy "$(ref "${t}")" "oci-archive:${dir}/two.tar:${t}"; done
+    names="$(tar -xOf "${dir}/two.tar" index.json |
+        jq -r '[.manifests[].annotations["org.opencontainers.image.ref.name"]] | join(",")')"
+    [[ "${names}" == app-enc-all ]] || fail "oci-archive holds ${names}"
+    ok "oci-archive after two writes holds only app-enc-all"
+
+    for t in "${LAYOUT_IMAGES[@]}"; do lcopy "$(ref "${t}")" "oci:${dir}/release:${t}"; done
+    tar -C "${dir}/release" -cf "${dir}/release.tar" .
+    for t in "${LAYOUT_IMAGES[@]}"; do
+        lcopy "oci-archive:${dir}/release.tar:${t}" "${site}:${t}"
+        [[ "$(digest "$(ref "${t}")")" == "$(digest "${site}:${t}")" ]] || fail "${t} digest changed"
+    done
+    ok "${#LAYOUT_IMAGES[@]} encrypted images in one layout, loaded from the tar: digests kept"
+
+    for t in "${LAYOUT_IMAGES[@]}"; do
+        case "${t}" in app-*) plain=app-plain ;; *) plain=plain ;; esac
+        lcopy --decryption-key "${KEYS}/enc.key" --decryption-key "${KEYS}/enc.crt" \
+            "${site}:${t}" "docker://${REGISTRY}/site/dec:${t}"
+        [[ "$(blobs "docker://${REGISTRY}/site/dec:${t}")" == "$(blobs "$(ref "${plain}")")" ]] ||
+            fail "${t} decrypts to other blobs than ${plain}"
+    done
+    ok "every restored image decrypts to the exact plaintext layer blobs"
+
+    # The blob of the alpine base layer in each image: its diff ID is in
+    # every config, encrypted or not.
+    echo "FINDING: each encrypted copy of a layer is a blob of its own, and the config names its plaintext:"
+    base="$(skopeo inspect --config --tls-verify=false "$(ref plain)" | jq -r '.rootfs.diff_ids[0]')"
+    pub="$(manifest "$(ref plain)" | jq -r '.layers[0].digest')"
+    copies="$(for t in "${LAYOUT_IMAGES[@]}"; do
+        paste <(skopeo inspect --config "oci:${dir}/release:${t}" | jq -r '.rootfs.diff_ids[]') \
+            <(skopeo inspect --raw "oci:${dir}/release:${t}" | jq -r '.layers[].digest')
+    done | awk -v b="${base}" '$1 == b {print $2}' | sort -u)"
+    [[ "$(wc -l <<<"${copies}")" == "${#LAYOUT_IMAGES[@]}" && "$(grep -c "${pub}" <<<"${copies}")" == 1 ]] ||
+        fail "alpine layer blobs: ${copies}"
+    ok "the alpine layer is stored ${#LAYOUT_IMAGES[@]} times, encrypted in 3 images and plaintext in" \
+        "app-enc-top; every config names its diff ID ${base:0:19}..."
+}
+
+# The site copy of the release decrypts to the build image's layers and
+# kept the release digest.
+promote() {
+    local release site build
+    copy --decryption-key provider:poc "docker://${SITE_RELEASE}:flow" "docker://${REGISTRY}/site/dec:flow"
+    release="$(digest "docker://${RELEASE_REPO}:flow")"
+    site="$(digest "docker://${SITE_RELEASE}:flow")"
+    build="$(digest "docker://${BUILD_REPO}:plain")"
+    [[ -n "${release}" && "${release}" == "${site}" && "${release}" != "${build}" ]] ||
+        fail "release ${release}, site ${site}, build ${build}"
+    same_layers "docker://${REGISTRY}/site/dec:flow" "docker://${BUILD_REPO}:plain" ||
+        fail "site copy decrypts to other layers"
+    ok "release encrypted on promotion, ${release:0:19}...; exported and imported with the digest kept," \
+        "decrypts to the build layers"
+}
+
+# app-enc-top: only the product layer encrypted, the base layer the public
+# alpine blob, unchanged.
+app_top() {
+    local m base
+    m="$(manifest "$(ref app-enc-top)")"
+    base="$(manifest "$(ref plain)" | jq -r '.layers[0].digest')"
+    jq -e --arg base "${base}" '(.layers | length) == 2
+        and (.layers[1].mediaType | endswith("+encrypted"))
+        and .layers[1].annotations["org.opencontainers.image.enc.keys.jwe"] != null
+        and (.layers[0].mediaType | endswith("+encrypted") | not)
+        and .layers[0].digest == $base' <<<"${m}" >/dev/null ||
+        fail "app-enc-top: not the product layer encrypted on the public alpine blob ${base}"
+    ok "app-enc-top: product layer encrypted, base layer is the public alpine blob ${base}"
+}
+
+encrypt_layers() {
+    local t
+    [[ "$(manifest "$(ref app-enc-all)" | jq '.layers | length')" == 2 ]] || fail "app-enc-all: expected 2 layers"
+    for t in app-enc-all app-enc-top; do
+        copy --decryption-key "${KEYS}/enc.key" "$(ref "${t}")" "$(ref "dec-${t}")"
+        same_layers "$(ref "dec-${t}")" "$(ref app-plain)" || fail "dec-${t} differs from app-plain"
+        ok "${t} decrypts to the product image layers"
+    done
+}
+
+# enc-many-1 has one recipient; enc-many-100 has 99 others and enc.pub last,
+# the worst case for unwrapping, which tries recipients in order.
+many_recipients() {
+    local m counts one all layers t start ms
+    echo "FINDING: the recipient count of every layer is readable without any key:"
+    m="$(manifest "$(ref enc-many-100)")"
+    counts="$(jq -r '[.layers[].annotations["org.opencontainers.image.enc.keys.jwe"]
+        | @base64d | fromjson | .recipients | length] | unique | join(",")' <<<"${m}")"
+    [[ "${counts}" == 100 ]] || fail "enc-many-100: recipient counts ${counts}"
+    one="$(manifest "$(ref enc-many-1)" | wc -c)"
+    all="$(wc -c <<<"${m}")"
+    layers="$(jq '.layers | length' <<<"${m}")"
+    ok "enc-many-100: 100 recipients on each of ${layers} layers, manifest ${all} bytes," \
+        "$(((all - one) / 99 / layers)) bytes per recipient and layer"
+    for t in enc-many-1 enc-many-100; do
+        start="$(date +%s%N)"
+        copy --decryption-key "${KEYS}/enc.key" "$(ref "${t}")" "$(ref "dec-${t}")"
+        ms="$((($(date +%s%N) - start) / 1000000))"
+        same_layers "$(ref "dec-${t}")" "$(ref layers-plain)" || fail "dec-${t} differs from layers-plain"
+        ok "${t} decrypts, ${ms} ms (measured, not asserted)"
+    done
+}
+
+# 450 recipients on ten layers make a manifest over 4 MiB, built locally in
+# an OCI layout, then pushed.
+manifest_limit() {
+    local over="oci:${BUILD}/many-over:over" keys=() size since
+    echo "FINDING: past the 4 MiB manifest limit, registry:3 refuses the push:"
+    rm -rf "${BUILD}/many-over"
+    for _ in $(seq 450); do keys+=(--encryption-key "jwe:${KEYS}/enc.pub"); done
+    copy "${keys[@]}" "$(ref layers-plain)" "${over}"
+    size="$(skopeo inspect --raw "${over}" | wc -c)"
+    [[ "${size}" -gt 4194304 ]] || fail "enc-many-over manifest only ${size} bytes"
+    since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    refused 'manifest invalid' copy "${over}" "$(ref enc-many-over)"
+    docker logs --since "${since}" "${REGISTRY_NAME}" 2>&1 | grep -q 'request body too large' ||
+        fail "registry log does not show the body size limit"
+    ! stored "$(ref enc-many-over)" || fail "enc-many-over was stored"
+    ok "450 recipients on 10 layers, manifest ${size} bytes: push refused, request body too large"
+    rm -rf "${BUILD}/many-over"
+}
+
+# skopeo copies the chart artifact but encrypts only image layer media types.
+artifacts() {
+    local a b
+    copy "${CHART_REF}:0.1.0" "${CHART_REF}:copy"
+    a="sha256:$(manifest "${CHART_REF}:0.1.0" | sha256sum | cut -d' ' -f1)"
+    b="sha256:$(manifest "${CHART_REF}:copy" | sha256sum | cut -d' ' -f1)"
+    [[ "${a}" == "${b}" ]] || fail "chart copy changed the digest"
+    ok "skopeo copies the Helm chart artifact unchanged, ${a}"
+    echo "FINDING: skopeo cannot encrypt a Helm chart; only image layer media types encrypt:"
+    refused "no counterpart for mediatype: \"${CHART_LAYER}" \
+        copy --encryption-key "jwe:${KEYS}/enc.pub" "${CHART_REF}:0.1.0" "${CHART_REF}:enc"
+    ! stored "${CHART_REF}:enc" || fail "an encrypted chart was stored"
+    ok "chart encryption refused: no counterpart for mediatype ${CHART_LAYER}, nothing stored"
+}
+
+# chart-enc: the chart as the layer of an encrypted image. Helm consumes only
+# its own media types, so the operator decrypts and extracts the chart first.
+chart_image() {
+    local dir="${BUILD}/chart-dec" layer
+    echo "FINDING: Helm cannot pull the chart wrapped in an image, so decryption is a separate step:"
+    refused 'minimum number of descriptors' helm pull "oci://${REGISTRY}/${REPO}@$(digest "$(ref chart-enc)")" \
+        --plain-http -d "${BUILD}"
+    ok "helm pull of chart-enc refused: not a Helm chart manifest"
+    rm -rf "${dir}"
+    mkdir -p "${dir}"
+    copy --decryption-key "${KEYS}/enc.key" "$(ref chart-enc)" "dir:${dir}/image"
+    layer="$(jq -r '.layers[0].digest | sub("sha256:"; "")' "${dir}/image/manifest.json")"
+    tar -xzf "${dir}/image/${layer}" -C "${dir}"
+    helm template "${dir}/chart/poc-chart-0.1.0.tgz" | grep -q 'content: poc-chart-content' ||
+        fail "decrypted chart does not render"
+    ok "chart-enc decrypted with skopeo and extracted; helm template renders it"
+    rm -rf "${dir}"
+}
+
+check="${1:?check}"
+"${check//-/_}"

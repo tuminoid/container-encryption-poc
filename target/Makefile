@@ -64,34 +64,46 @@ check-tools: check-base
 	$(call require,kubectl,https://kubernetes.io/docs/tasks/tools/)
 
 images:
-	$(MAKE) -C ../encrypt promote encrypt-layers
+	$(MAKE) -C ../encrypt release-image layers-image
 
-$(T)/kind.yaml: Makefile
-	@mkdir -p $(T)/certs.d
-	@{ \
-	echo 'kind: Cluster'; \
-	echo 'apiVersion: kind.x-k8s.io/v1alpha4'; \
-	echo 'containerdConfigPatches:'; \
-	echo '- |-'; \
-	echo '  [plugins."io.containerd.grpc.v1.cri".registry]'; \
-	echo '    config_path = "/etc/containerd/certs.d"'; \
-	echo 'nodes:'; \
-	for r in control-plane enabled disabled; do \
-		role=worker; [ $$r != control-plane ] || role=control-plane; \
-		echo "- role: $$role"; \
-		echo '  image: $(NODE_IMAGE)'; \
-		echo '  extraMounts:'; \
-		echo "  - {hostPath: $(T)/certs.d, containerPath: /etc/containerd/certs.d, readOnly: true}"; \
-		[ $$r = control-plane ] && continue; \
-		echo "  labels: {$(TAINT): $$r}"; \
-		echo '  kubeadmConfigPatches:'; \
-		echo '  - |'; \
-		echo '    kind: JoinConfiguration'; \
-		echo '    nodeRegistration:'; \
-		echo '      taints:'; \
-		echo '      - {key: $(TAINT), value: pending, effect: NoSchedule}'; \
-	done; \
-	} > $@
+# $(call kind-worker,node setup label): a worker that joins with the setup
+# taint; the label selects whether the node-setup DaemonSet runs on it
+define kind-worker
+- role: worker
+  image: $(NODE_IMAGE)
+  extraMounts:
+  - {hostPath: $(T)/certs.d, containerPath: /etc/containerd/certs.d, readOnly: true}
+  labels: {$(TAINT): $(1)}
+  kubeadmConfigPatches:
+  - |
+    kind: JoinConfiguration
+    nodeRegistration:
+      taints:
+      - {key: $(TAINT), value: pending, effect: NoSchedule}
+endef
+
+define KIND_CONFIG
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+containerdConfigPatches:
+- |-
+  [plugins."io.containerd.grpc.v1.cri".registry]
+    config_path = "/etc/containerd/certs.d"
+nodes:
+- role: control-plane
+  image: $(NODE_IMAGE)
+  extraMounts:
+  - {hostPath: $(T)/certs.d, containerPath: /etc/containerd/certs.d, readOnly: true}
+$(call kind-worker,enabled)
+$(call kind-worker,disabled)
+endef
+
+# make expands a whole recipe before it runs it, so the directory is an
+# order-only prerequisite.
+$(T)/certs.d:
+	@mkdir -p $@
+$(T)/kind.yaml: Makefile | $(T)/certs.d
+	$(file >$@,$(KIND_CONFIG))
 
 # The registry entry is written after the registry joined the kind network:
 # containerd reads certs.d on every pull.
@@ -103,7 +115,7 @@ kind-cluster: check-tools registry $(T)/kind.yaml
 
 cluster: kind-cluster
 	@mkdir -p $(T)/certs.d/$(REG_containerd)
-	@{ echo '[host."http://$(REG_containerd)"]'; echo '  capabilities = ["pull", "resolve"]'; } \
+	@printf '%s\n' '[host."http://$(REG_containerd)"]' '  capabilities = ["pull", "resolve"]' \
 		> $(T)/certs.d/$(REG_containerd)/hosts.toml
 	@$(KUBECTL_containerd) wait --for=condition=Ready node --all --timeout=180s >/dev/null
 
@@ -140,7 +152,7 @@ endef
 
 # $(call ready,runtime): the DaemonSets rolled out on every enabled node
 define ready
-	@for w in ds/node-setup deploy/keyprovider ds/keyprovider-local; do \
+	@for w in ds/node-setup deploy/keyprovider; do \
 		$(KUBECTL_$(1)) -n poc-system rollout status $$w --timeout=300s >/dev/null || \
 			{ echo "[FAIL] $(1): $$w not ready"; exit 1; }; done
 	@echo "OK: $(1): nodes set up by the node-setup DaemonSet, key service running"
@@ -168,7 +180,7 @@ setup-crio: tools images kms $(KYVERNO_YAML)
 # finished rollout does not mean the policy webhook answers yet.
 policy-%: setup-%
 	@$(KUBECTL_$*) get ns flow >/dev/null 2>&1 || $(KUBECTL_$*) create ns flow >/dev/null
-	@./policy.sh flow "$(REG_$*)/*" > $(T)/policy-$*.yaml
+	@./policy.sh flow > $(T)/policy-$*.yaml
 	@for i in $$(seq 1 60); do out=$$($(KUBECTL_$*) apply -f $(T)/policy-$*.yaml 2>&1) && break; \
 		[ $$i = 60 ] && { echo "[FAIL] policy not applied: $$out"; exit 1; }; sleep 2; done
 	@$(KUBECTL_$*) wait --for=jsonpath='{.status.conditionStatus.ready}'=true ivpol/encrypted --timeout=120s >/dev/null || \
@@ -188,7 +200,7 @@ secret-at-rest-%: setup-%
 encrypted-only-tests-%: policy-%
 	@echo "== $*: admitting encrypted images only"
 	@echo "FINDING: an ImageValidatingPolicy needs an attestor even when no rule verifies a signature:"
-	@./policy.sh flow "$(REG_$*)/*" none > $(T)/policy-encrypted-bare.yaml
+	@./policy.sh flow none > $(T)/policy-encrypted-bare.yaml
 	@if out=$$($(KUBECTL_$*) apply --dry-run=server -f $(T)/policy-encrypted-bare.yaml 2>&1); then \
 		echo "[FAIL] policy without an attestor accepted"; exit 1; fi; \
 	grep -q 'spec.attestors: Required value' <<<"$$out" || { echo "[FAIL] $$out"; exit 1; }; \

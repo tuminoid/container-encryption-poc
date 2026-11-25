@@ -12,8 +12,8 @@
 //	poc-keyprovider keygen <key-dir> <key-id>
 //	    Writes an X-Wing key pair for the pq mode, unless it exists.
 //	poc-keyprovider serve <kms-dir> <tls-dir> <address>
-//	    The kms mode as the ocicrypt gRPC KeyProviderService, over TLS 1.3
-//	    with a required client certificate: <tls-dir> holds server.crt,
+//	    The kms mode's unwrap as the ocicrypt gRPC KeyProviderService, over
+//	    TLS 1.3 with a required client certificate: <tls-dir> holds server.crt,
 //	    server.key and ca.crt, the CA of the client certificates. Logs to
 //	    stdout, with the client certificate's common name.
 //
@@ -276,10 +276,10 @@ func readPEM(path, typ string) ([]byte, error) {
 	return block.Bytes, nil
 }
 
-// gRPC methods of the ocicrypt KeyProviderService and the protocol operation
-// each carries.
+// gRPC methods of the ocicrypt KeyProviderService the service answers, and
+// the protocol operation each carries. Nodes only unwrap: WrapKey is not
+// served, so a client certificate cannot encrypt under the KMS key.
 var grpcOps = map[string]string{
-	"/keyprovider.KeyProviderService/WrapKey":   "keywrap",
 	"/keyprovider.KeyProviderService/UnWrapKey": "keyunwrap",
 }
 

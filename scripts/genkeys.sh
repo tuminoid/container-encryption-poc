@@ -9,8 +9,8 @@
 #                     self-signed.
 #   alt.key, alt.pub  second recipient, for multi-recipient tests
 #   wrong.key         unrelated key, for negative tests
-#   next.key, next.pub  image key of the next key period, RSA 3072: SoftHSM2
-#                     2.6.1 and the software TPM cannot take an RSA 4096 key
+#   next.key, next.pub  image key of the next key period, RSA 3072: pkcs11-tool
+#                     0.26 and the software TPM cannot take an RSA 4096 key
 #                     wrapped
 #
 # Key service TLS, kp-tls/, a CA of its own:

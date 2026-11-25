@@ -3,7 +3,9 @@
 # keyprovider-kms. Once as a Deployment behind a Service with a fixed
 # cluster IP, as nodes resolve no cluster DNS names, and once as a
 # DaemonSet in the host network serving its own node on 127.0.0.1. The
-# Secrets are written by make. __IMAGE__ is the tools image by digest.
+# DaemonSet mounts the KMS key on the node it serves: it shows the local
+# transport only, not a node without the key. The Secrets are written by
+# make. __IMAGE__ is the tools image by digest.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -20,8 +22,12 @@ spec:
         app: keyprovider
     spec:
       terminationGracePeriodSeconds: 0
+      # On the control plane, so the KMS key Secret is never mounted on a
+      # node that decrypts.
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: ""
       tolerations:
-      - key: poc.example.com/node-setup
+      - key: node-role.kubernetes.io/control-plane
         operator: Exists
         effect: NoSchedule
       containers:
@@ -72,8 +78,10 @@ spec:
     spec:
       hostNetwork: true
       terminationGracePeriodSeconds: 0
+      # Only on nodes labelled for it: target/cases.sh labels the node under
+      # test for the node-local cases.
       nodeSelector:
-        poc.example.com/node-setup: enabled
+        poc.example.com/key-service: local
       tolerations:
       - key: poc.example.com/node-setup
         operator: Exists

@@ -72,7 +72,8 @@ provider_conf() {
 }
 
 # node_case <service|local> <client|rogue> [key file...]: the node case
-# the DaemonSet applies; a change rolls the DaemonSet.
+# the DaemonSet applies; a change rolls the DaemonSet. Every node case starts
+# without the node-local key service, which a case turns on itself.
 node_case() {
     local p="$1" c="$2" changed f
     shift 2
@@ -94,6 +95,7 @@ node_case() {
         bad "node case ${p} ${c} $*: DaemonSet not rolled out"
         exit 1
     fi
+    local_service off
 }
 
 # clear_node: drop the test pods and the POC images from the node under
@@ -118,12 +120,14 @@ clear_node() {
 
 # start <name> <image>: create a test pod on the node under test; prints the
 # refusal and returns 1 when admission denies it. TOLERATE=1 tolerates the
-# setup taint, PULL sets the pull policy.
+# setup taint, PULL sets the pull policy, INIT adds an init container of
+# that image.
 start() {
     local over
-    over="$(jq -cn --arg n "${NODE}" --arg t "${TOLERATE:-}" --arg k "${TAINT}" \
+    over="$(jq -cn --arg n "${NODE}" --arg t "${TOLERATE:-}" --arg k "${TAINT}" --arg i "${INIT:-}" \
         '{spec: ({nodeSelector: {"kubernetes.io/hostname": $n}} +
-        if $t == "1" then {tolerations: [{key: $k, operator: "Exists"}]} else {} end)}')"
+        if $t == "1" then {tolerations: [{key: $k, operator: "Exists"}]} else {} end +
+        if $i != "" then {initContainers: [{name: "init", image: $i, command: ["true"]}]} else {} end)}')"
     k delete pod "$1" --ignore-not-found --now --wait=true >/dev/null
     { k run "$1" --image "$2" --restart=Never --image-pull-policy "${PULL:-IfNotPresent}" \
         --overrides "${over}" --command -- sleep 3600 >/dev/null; } 2>&1
@@ -179,7 +183,7 @@ setup_pods() {
 # reset: the node back to stock, as it joined: no DaemonSet pod, no setup,
 # the taint in place
 reset() {
-    kubectl label node "${NODE}" "${TAINT}=disabled" --overwrite >/dev/null
+    kubectl label node "${NODE}" "${TAINT}=disabled" poc.example.com/key-service- --overwrite >/dev/null
     for _ in $(seq 1 60); do [[ -z "$(setup_pods)" ]] && break; sleep 2; done
     clear_node
     # The scripts run on the node and expand there.
@@ -232,15 +236,44 @@ node_setup() {
 unwraps() { ks logs "$1" --since-time="$2" | grep 'keyunwrap'; }
 # local_pod: the node-local key service pod on the node under test
 local_pod() { ks get pod -l app=keyprovider-local --field-selector "spec.nodeName=${NODE}" -o name; }
+# local_service on|off: the node-local key service, which mounts the KMS
+# key, on the node under test only for the cases that use it
+local_service() {
+    if [[ "$1" == on ]]; then
+        kubectl label node "${NODE}" poc.example.com/key-service=local --overwrite >/dev/null
+        for _ in $(seq 1 60); do [[ -n "$(local_pod)" ]] && break; sleep 2; done
+        ks wait --for=condition=Ready "$(local_pod)" --timeout=120s >/dev/null ||
+            { bad "${NODE}: node-local key service not ready"; exit 1; }
+    else
+        # The CRI-O worker joins after the first node case: no node yet, no label.
+        kubectl label node "${NODE}" poc.example.com/key-service- >/dev/null 2>&1
+        for _ in $(seq 1 60); do [[ -z "$(local_pod)" ]] && break; sleep 2; done
+        [[ -z "$(local_pod)" ]] || { bad "${NODE}: node-local key service still running"; exit 1; }
+    fi
+}
+# kms_pods: pods on the node under test that mount the KMS key Secret;
+# Secrets mount only in their own namespace
+kms_pods() {
+    ks get pods --field-selector "spec.nodeName=${NODE}" -o json |
+        jq '[.items[] | select(any(.spec.volumes[]?; .secret.secretName == "keyprovider-kms"))] | length'
+}
+# call_local <method>: the HTTP status of an empty call to the node-local
+# key service, with the node's client certificate
+call_local() {
+    node_sh "curl -s --http2 -o /dev/null -w '%{http_code}' -X POST --cacert /etc/poc-keyprovider/ca.crt \
+        --cert /etc/poc-keyprovider/client.crt --key /etc/poc-keyprovider/client.key \
+        --connect-to keyprovider.example.com:443:${LOCAL} https://keyprovider.example.com/keyprovider.KeyProviderService/$1"
+}
 
 key_service() {
-    local img="$1" since log want
+    local img="$1" since log want unwrap wrap
     node_case service client
     echo "Key service Deployment, no key file on the node:"
     clear_node
     since="$(date -u +%FT%TZ)"
     expect service-no-key-file "${img}" running
     [[ -z "$(node_sh "ls -A ${KEYDIR}")" ]] && ok "${NODE}: ${KEYDIR} empty" || bad "${NODE}: key files in ${KEYDIR}"
+    [[ "$(kms_pods)" == 0 ]] && ok "${NODE}: no pod mounts the KMS key" || bad "${NODE}: a pod mounts the KMS key"
     log="$(unwraps deploy/keyprovider "${since}")"
     grep -q 'client=node@example.com keyunwrap kid=image-key dc=' <<<"${log}" && ! grep -q 'privkeys=' <<<"${log}" &&
         ok "service received, no private key: ${log%%$'\n'*}" || bad "service log: ${log}"
@@ -262,6 +295,7 @@ key_service() {
         ok "service log: TLS handshake error, client didn't provide a certificate" ||
         bad "service log shows no refused handshake"
     echo "Presented anyway, by openssl on the node to the node-local service, it is refused:"
+    local_service on
     since="$(date -u +%FT%TZ)"
     node_sh "openssl s_client -connect ${LOCAL} -servername keyprovider.example.com -CAfile /etc/poc-keyprovider/ca.crt \
         -cert /etc/poc-keyprovider/client.crt -key /etc/poc-keyprovider/client.key </dev/null >/dev/null 2>&1" || true
@@ -281,17 +315,22 @@ key_service() {
         bad "service log: ${log}"
     echo "Node-local key service DaemonSet:"
     node_case local client
+    local_service on
     clear_node
     since="$(date -u +%FT%TZ)"
     expect local-no-key-file "${img}" running
     log="$(unwraps "$(local_pod)" "${since}")"
     [[ -n "${log}" ]] && ok "${NODE} local service received: ${log%%$'\n'*}" || bad "no unwrap on the local service"
-    ks patch ds keyprovider-local -p '{"spec":{"template":{"spec":{"nodeSelector":{"poc.example.com/key-service":"off"}}}}}' >/dev/null
-    for _ in $(seq 1 30); do [[ -z "$(local_pod)" ]] && break; sleep 2; done
+    echo "With a valid client certificate the service answers UnWrapKey, not WrapKey:"
+    # HTTP 200 is a served method, even for this empty request, which gets a
+    # gRPC error status; 404 is a method the service does not serve.
+    unwrap="$(call_local UnWrapKey)"
+    wrap="$(call_local WrapKey)"
+    [[ "${unwrap}" == 200 && "${wrap}" == 404 ]] && ok "UnWrapKey HTTP ${unwrap}, WrapKey HTTP ${wrap}" ||
+        bad "UnWrapKey HTTP ${unwrap}, WrapKey HTTP ${wrap}, expected 200 and 404"
+    local_service off
     clear_node
     expect local-down "${img}" pullfail "${DOWN}"
-    ks patch ds keyprovider-local --type=json -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector/poc.example.com~1key-service"}]' >/dev/null
-    ks rollout status ds keyprovider-local --timeout=120s >/dev/null
     node_case service client
 }
 
@@ -309,16 +348,28 @@ secret_at_rest() {
 }
 
 encrypted_only() {
+    local out
     NS=flow
     node_case service client
     clear_node
     expect flow-encrypted "$1" running
     [[ "$(k get pod flow-encrypted -o jsonpath='{.spec.containers[0].image}')" == "$1" ]] &&
         ok "flow-encrypted: image reference unchanged by admission" || bad "flow-encrypted: image reference rewritten"
-    echo "FINDING: a policy requiring every layer to be +encrypted denies a plaintext image, and"
-    echo "         an image with a public plaintext base layer:"
+    echo "FINDING: a policy requiring every layer to be +encrypted denies a plaintext image, an"
+    echo "         image with a public plaintext base layer, a plaintext init or ephemeral"
+    echo "         container, and an image from another registry:"
     expect flow-plaintext "$2" denied 'not every image layer is encrypted'
     expect flow-partly-encrypted "$3" denied 'not every image layer is encrypted'
+    INIT="$2" expect flow-plaintext-init "$1" denied 'not every image layer is encrypted'
+    # Matched, the image is looked up and the lookup fails, which denies it;
+    # an unmatched image would be admitted unchecked.
+    expect flow-other-registry registry.example.com/alpine:plain denied 'encrypted error: .*registry.example.com'
+    if out="$(k debug flow-encrypted --image "$2" --container plaintext -- true 2>&1)"; then
+        bad "flow-plaintext-ephemeral: admitted"
+    else
+        grep -q 'not every image layer is encrypted' <<<"${out}" &&
+            ok "flow-plaintext-ephemeral: denied at admission" || bad "flow-plaintext-ephemeral: ${out:0:400}"
+    fi
     echo "FINDING: the node setup image, plaintext by necessity, is denied: an encrypted-only"
     echo "         policy cannot cover the namespace that sets nodes up for decryption:"
     expect flow-setup-image "$4" denied 'not every image layer is encrypted'

@@ -34,9 +34,12 @@ HSM_PIN := 1234
 IMGCRYPT_VERSION := v2.0.3
 NODES := $(BUILD)/nodes
 EXPECT := ./expect-pod.sh
-# The helper scripts read the context too: never the current one.
-export KUBE_CONTEXT := kind-$(CLUSTER)
-KUBECTL := kubectl --context $(KUBE_CONTEXT)
+# The cluster's own kubeconfig, never ~/.kube/config. Named on the kubectl
+# command line too, as $(shell) does not see exported variables before GNU
+# make 4.4; the scripts read the exported one.
+export KUBECONFIG := $(BUILD)/kubeconfig
+KUBECTL := kubectl --kubeconfig $(KUBECONFIG)
+export KEYS NODES HSM_PIN CLUSTER_REGISTRY TPM_IMAGE
 NOKEY_ERR := 'missing private key|none of the private keys could be used|wrong diff id "sha256:e3b0c442'
 # containerd reports any decryption failure as this mismatch at times, see
 # decrypt-tests: the alternative in every pullfail regex of a failing key
@@ -50,7 +53,8 @@ CHAIN = $(shell skopeo inspect --config --tls-verify=false $(call REF,plain) | j
 # $(call clear,poc-key): drop POC images and their plaintext snapshots from a
 # node, so the next encrypted pull must decrypt.
 clear = ./clear-node.sh $(1) $(CLUSTER_REGISTRY) $(CHAIN)
-PROVIDER_NODE = $(shell $(KUBECTL) get node -l poc-key=provider -o jsonpath='{.items[0].metadata.name}')
+# Node setup and the cases that change node state
+NODE = CHAIN=$(CHAIN) ./node.sh
 HSM_NODE = $(shell $(KUBECTL) get node -l poc-key=hsm -o jsonpath='{.items[0].metadata.name}')
 TPM_NODE = $(shell $(KUBECTL) get node -l poc-key=tpm -o jsonpath='{.items[0].metadata.name}')
 
@@ -76,7 +80,7 @@ check-tools: check-base
 
 images:
 	$(MAKE) -C ../encrypt encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-next \
-		encrypt-provider encrypt-pq encrypt-layers many-recipients
+		provider-image pq-image layers-image many-image
 
 $(CTD_DECODER):
 	@mkdir -p $(BUILD)
@@ -97,111 +101,98 @@ tpm-image:
 		docker build -q --build-arg NODE_IMAGE=$(NODE_IMAGE) -t $(TPM_IMAGE) -f tpm/Dockerfile . >/dev/null; \
 		echo "OK: built $(TPM_IMAGE)"; }
 
-# Per-node key directories and registry host config. The pkcs7 recipient
-# needs the certificate next to the private key. The hsm node gets the
-# PKCS#11 key file: a URI naming the token, the key and the module. The
-# provider node gets an empty key directory, its own copy of the KMS key, the
-# X-Wing private key in a provider directory, and the keyprovider
-# configuration with node paths. The X-Wing key cannot go into the standard
-# key directory: ocicrypt rejects the unknown key type there.
-node-files: keys provider
-	@mkdir -p $(NODES)/right $(NODES)/wrong $(NODES)/none $(NODES)/hsm $(NODES)/tpm \
-		$(NODES)/provider $(NODES)/provider-kms $(NODES)/provider-pq
+# The PKCS#11 key files: a URI naming the token, the key, the module and
+# the PIN.
+define HSM_KEY_FILE
+pkcs11:
+  uri: pkcs11:token=poc;object=enc;type=private?module-name=softhsm2&pin-value=$(HSM_PIN)
+endef
+define TPM_KEY_FILE
+pkcs11:
+  uri: pkcs11:token=poc;object=next;type=private?module-name=tpm2_pkcs11&pin-value=$(HSM_PIN)
+endef
+
+# Per-node key directories and the registry host config, plain HTTP. The pkcs7 recipient
+# needs the certificate next to the private key. The provider node gets an
+# empty key directory, its own copy of the KMS key, the X-Wing private key in
+# a provider directory, and the keyprovider configuration with node paths.
+# The X-Wing key cannot go into the standard key directory: ocicrypt rejects
+# the unknown key type there.
+NODE_DIRS := $(addprefix $(NODES)/,right wrong none hsm tpm provider provider-kms provider-pq)
+node-files: keys provider $(NODE_DIRS) $(NODES)/hsm/enc.yaml $(NODES)/tpm/next.yaml
+	@install -m 600 $(KEYS)/enc.key $(NODES)/right/enc.key
+	@install -m 644 $(KEYS)/enc.crt $(NODES)/right/enc.crt
+	@install -m 600 $(KEYS)/wrong.key $(NODES)/wrong/wrong.key
 	@install -m 600 $(KMS)/$(KMS_KEY).key $(NODES)/provider-kms/$(KMS_KEY).key
 	@install -m 600 $(PQ)/$(PQ_KEY).key $(NODES)/provider-pq/$(PQ_KEY).key
 	@jq -n --arg p /usr/local/bin/poc-keyprovider --arg l /var/log/poc-keyprovider.log \
 		'def kp(m; d): {"cmd": {"path": $$p, "args": [m, d, $$l]}}; {"key-providers": {"poc": kp("kms"; "/etc/poc-kms"), "pq": kp("pq"; "/etc/poc-pq")}}' \
 		> $(NODES)/provider.json
-	@{ echo 'pkcs11:'; \
-	echo '  uri: pkcs11:token=poc;object=enc;type=private?module-name=softhsm2&pin-value=$(HSM_PIN)'; \
-	} > $(NODES)/hsm/enc.yaml
-	@{ echo 'pkcs11:'; \
-	echo '  uri: pkcs11:token=poc;object=next;type=private?module-name=tpm2_pkcs11&pin-value=$(HSM_PIN)'; \
-	} > $(NODES)/tpm/next.yaml
-	@install -m 600 $(KEYS)/enc.key $(NODES)/right/enc.key
-	@install -m 644 $(KEYS)/enc.crt $(NODES)/right/enc.crt
-	@install -m 600 $(KEYS)/wrong.key $(NODES)/wrong/wrong.key
-	@mkdir -p "$(BUILD)/certs.d/$(CLUSTER_REGISTRY)"
-	@{ echo '[host."http://$(CLUSTER_REGISTRY)"]'; echo '  capabilities = ["pull", "resolve"]'; } \
-		> "$(BUILD)/certs.d/$(CLUSTER_REGISTRY)/hosts.toml"
+	@mkdir -p $(BUILD)/certs.d/$(CLUSTER_REGISTRY)
+	@printf '%s\n' '[host."http://$(CLUSTER_REGISTRY)"]' '  capabilities = ["pull", "resolve"]' \
+		> $(BUILD)/certs.d/$(CLUSTER_REGISTRY)/hosts.toml
 
-$(BUILD)/kind.yaml: Makefile
-	@mkdir -p $(BUILD)
-	@{ \
-	echo 'kind: Cluster'; \
-	echo 'apiVersion: kind.x-k8s.io/v1alpha4'; \
-	echo 'containerdConfigPatches:'; \
-	echo '- |-'; \
-	echo '  [plugins."io.containerd.grpc.v1.cri".registry]'; \
-	echo '    config_path = "/etc/containerd/certs.d"'; \
-	echo 'nodes:'; \
-	echo '- role: control-plane'; \
-	echo '  image: $(NODE_IMAGE)'; \
-	for k in right wrong none transfer dedup local hsm provider tpm; do \
-		d=$$k; [ $$k = transfer ] || [ $$k = local ] && d=right; [ $$k = dedup ] && d=none; \
-		echo '- role: worker'; \
-		i='$(NODE_IMAGE)'; [ $$k != hsm ] || i='$(HSM_IMAGE)'; [ $$k != tpm ] || i='$(TPM_IMAGE)'; echo "  image: $$i"; \
-		echo "  labels: {poc-key: $$k}"; \
-		echo '  extraMounts:'; \
-		echo "  - {hostPath: $(CTD_DECODER), containerPath: /usr/local/bin/ctd-decoder, readOnly: true}"; \
-		echo "  - {hostPath: $(NODES)/$$d, containerPath: /etc/containerd/ocicrypt/keys, readOnly: true}"; \
-		echo "  - {hostPath: $(BUILD)/certs.d, containerPath: /etc/containerd/certs.d, readOnly: true}"; \
-		[ $$k != provider ] || { \
-		echo "  - {hostPath: $(PROVIDER), containerPath: /usr/local/bin/poc-keyprovider, readOnly: true}"; \
-		echo "  - {hostPath: $(NODES)/provider-kms, containerPath: /etc/poc-kms, readOnly: true}"; \
-		echo "  - {hostPath: $(NODES)/provider-pq, containerPath: /etc/poc-pq, readOnly: true}"; \
-		echo "  - {hostPath: $(NODES)/provider.json, containerPath: /etc/containerd/ocicrypt/ocicrypt_keyprovider.conf, readOnly: true}"; }; \
-	done; \
-	} > $@
+# Generated files: make expands a whole recipe before it runs it, so their
+# directories are order-only prerequisites.
+$(NODE_DIRS):
+	@mkdir -p $@
+$(NODES)/hsm/enc.yaml: Makefile | $(NODES)/hsm
+	$(file >$@,$(HSM_KEY_FILE))
+$(NODES)/tpm/next.yaml: Makefile | $(NODES)/tpm
+	$(file >$@,$(TPM_KEY_FILE))
+
+# $(call kind-worker,poc-key,key directory,node image): a worker with
+# ctd-decoder, the key directory and the registry configuration mounted
+define kind-worker
+- role: worker
+  image: $(3)
+  labels: {poc-key: $(1)}
+  extraMounts:
+  - {hostPath: $(CTD_DECODER), containerPath: /usr/local/bin/ctd-decoder, readOnly: true}
+  - {hostPath: $(NODES)/$(2), containerPath: /etc/containerd/ocicrypt/keys, readOnly: true}
+  - {hostPath: $(BUILD)/certs.d, containerPath: /etc/containerd/certs.d, readOnly: true}
+endef
+
+define KIND_CONFIG
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+containerdConfigPatches:
+- |-
+  [plugins."io.containerd.grpc.v1.cri".registry]
+    config_path = "/etc/containerd/certs.d"
+nodes:
+- role: control-plane
+  image: $(NODE_IMAGE)
+$(call kind-worker,right,right,$(NODE_IMAGE))
+$(call kind-worker,wrong,wrong,$(NODE_IMAGE))
+$(call kind-worker,none,none,$(NODE_IMAGE))
+$(call kind-worker,transfer,right,$(NODE_IMAGE))
+$(call kind-worker,dedup,none,$(NODE_IMAGE))
+$(call kind-worker,local,right,$(NODE_IMAGE))
+$(call kind-worker,hsm,hsm,$(HSM_IMAGE))
+$(call kind-worker,provider,provider,$(NODE_IMAGE))
+  - {hostPath: $(PROVIDER), containerPath: /usr/local/bin/poc-keyprovider, readOnly: true}
+  - {hostPath: $(NODES)/provider-kms, containerPath: /etc/poc-kms, readOnly: true}
+  - {hostPath: $(NODES)/provider-pq, containerPath: /etc/poc-pq, readOnly: true}
+  - {hostPath: $(NODES)/provider.json, containerPath: /etc/containerd/ocicrypt/ocicrypt_keyprovider.conf, readOnly: true}
+$(call kind-worker,tpm,tpm,$(TPM_IMAGE))
+endef
+
+$(BUILD)/kind.yaml: Makefile | $(NODES)/right
+	$(file >$@,$(KIND_CONFIG))
 
 cluster: check-tools registry ctd-decoder hsm-image tpm-image node-files $(BUILD)/kind.yaml
 	@kind get clusters 2>/dev/null | grep -qx $(CLUSTER) || \
-		kind create cluster --name $(CLUSTER) --config $(BUILD)/kind.yaml
+		kind create cluster --name $(CLUSTER) --kubeconfig $(KUBECONFIG) --config $(BUILD)/kind.yaml
 	@[ "$$(docker inspect -f '{{json .NetworkSettings.Networks.kind}}' $(REGISTRY_NAME))" != null ] || \
 		docker network connect kind $(REGISTRY_NAME)
 	@$(KUBECTL) wait --for=condition=Ready node --all --timeout=180s >/dev/null
 
-# kind sets discard_unpacked_layers = true, which makes containerd fall back
-# from the Transfer Service to the local pull path. Undo that on one node to
-# exercise the Transfer Service, the containerd default since 2.1.
 transfer-node: cluster
-	@n=$$($(KUBECTL) get node -l poc-key=transfer -o jsonpath='{.items[0].metadata.name}'); \
-	docker exec $$n grep -q 'discard_unpacked_layers = false' /etc/containerd/config.toml || { \
-		docker exec $$n sed -i 's/discard_unpacked_layers = true/discard_unpacked_layers = false/' /etc/containerd/config.toml; \
-		docker exec $$n systemctl restart containerd; \
-		echo "OK: $$n pulls through the Transfer Service"; }
+	@$(NODE) transfer-node
 
-# The configuration a production containerd node needs, independent of kind's
-# implicit fallback: migrate the kind version 2 file to the current format,
-# keep unpacked layers, and select the local pull path explicitly. In a
-# version 2 file use_local_image_pull is silently ignored.
 local-node: cluster
-	@n=$$($(KUBECTL) get node -l poc-key=local -o jsonpath='{.items[0].metadata.name}'); \
-	docker exec $$n grep -q 'use_local_image_pull = true' /etc/containerd/config.toml || { \
-		docker exec $$n sh -c 'containerd config migrate 2>/dev/null > /tmp/config.toml && \
-			sed -i -e "s/discard_unpacked_layers = true/discard_unpacked_layers = false/" \
-				-e "s/use_local_image_pull = false/use_local_image_pull = true/" /tmp/config.toml && \
-			cp /tmp/config.toml /etc/containerd/config.toml'; \
-		docker exec $$n systemctl restart containerd; \
-		echo "OK: $$n pulls locally by explicit configuration"; }; \
-	docker exec $$n containerd config dump 2>/dev/null | grep -q 'use_local_image_pull = true' && \
-	docker exec $$n containerd config dump 2>/dev/null | grep -q 'discard_unpacked_layers = false' || { \
-		echo "[FAIL] $$n: explicit local pull configuration not effective"; exit 1; }
-
-# The site imports the delivered private key into its HSM once; afterwards
-# the key exists only in the token. The PIN sits in the node key file. This
-# key is RSA 4096, which SoftHSM2 2.6.1 cannot take wrapped, see
-# key-period-tests, so it is imported in plaintext.
-define hsm-token
-	@docker exec $(HSM_NODE) softhsm2-util --show-slots 2>/dev/null | grep -q 'Label: *poc *$$' || { \
-		docker exec -i $(HSM_NODE) sh -c 'umask 077; cat > /root/enc.key && \
-			softhsm2-util --init-token --free --label poc \
-			--pin $(HSM_PIN) --so-pin $(HSM_PIN) >/dev/null && \
-			softhsm2-util --import /root/enc.key --token poc --label enc --id 01 \
-			--pin $(HSM_PIN) >/dev/null || { softhsm2-util --delete-token --token poc >/dev/null; \
-			rm -f /root/enc.key; exit 1; }; rm -f /root/enc.key' < $(KEYS)/enc.key; \
-		echo "OK: enc.key imported into the SoftHSM2 token on $(HSM_NODE)"; }
-endef
+	@$(NODE) local-node
 
 # cluster keeps an existing cluster, so a new HSM_IMAGE needs a new cluster;
 # keys and registry images stay.
@@ -209,7 +200,7 @@ hsm-node: cluster
 	@[ "$$(docker inspect -f '{{.Config.Image}}' $(HSM_NODE))" = $(HSM_IMAGE) ] || { \
 		echo "[FAIL] $(HSM_NODE) does not run $(HSM_IMAGE); recreate the cluster: make -C k8s clean test"; \
 		exit 1; }
-	$(hsm-token)
+	@$(NODE) hsm-token
 
 # The token holds the next period's image key, RSA 3072, delivered wrapped.
 tpm-node: cluster
@@ -236,15 +227,11 @@ decrypt-tests: setup
 	@$(EXPECT) jwe-on-none $(call IMG,enc-jwe) none pullfail $(NOKEY_ERR)
 	@echo "FINDING: the Transfer Service pull path does not decrypt, though the node has"
 	@echo "         the key; the error varies as without a key, or is UnmarshalAny:"
-	@$(EXPECT) jwe-on-transfer $(call IMG,enc-jwe) transfer pullfail 'UnmarshalAny|wrong diff id "sha256:e3b0c442'
+	@$(EXPECT) jwe-on-transfer $(call IMG,enc-jwe) transfer pullfail 'UnmarshalAny|$(EMPTY_DIFF)'
 	@echo "FINDING: explicit use_local_image_pull = true (version 3+ config) decrypts:"
 	@$(call clear,local)
 	@$(EXPECT) jwe-on-local $(call IMG,enc-jwe) local running
-	@n=$$($(KUBECTL) get node -l poc-key=local -o jsonpath='{.items[0].metadata.name}'); \
-	pid=$$(docker exec $$n systemctl show -p MainPID --value containerd); \
-	if docker exec $$n journalctl --no-pager _PID=$$pid | grep -q 'Falling back to local image pull'; then \
-		echo "[FAIL] $$n used the implicit fallback, not the explicit setting"; exit 1; fi; \
-	echo "[OK] $$n: local pull by explicit setting, no implicit fallback"
+	@$(NODE) no-fallback
 	@echo "Product image, all layers or only the product layer encrypted:"
 	@$(call clear,right)
 	@$(EXPECT) app-all-on-right $(call IMG,app-enc-all) right running
@@ -266,23 +253,11 @@ decrypt-tests: setup
 cached-image: decrypt-tests
 	@$(call clear,right)
 	@$(EXPECT) jwe-cache-fill $(call IMG,enc-jwe) right running
-	@mv $(NODES)/right/enc.key $(NODES)/right-enc.key.off
-	@$(EXPECT) jwe-cached-nokey $(call IMG,enc-jwe) right running '' Never || \
-		{ mv $(NODES)/right-enc.key.off $(NODES)/right/enc.key; exit 1; }
-	@mv $(NODES)/right-enc.key.off $(NODES)/right/enc.key
+	@$(NODE) without $(NODES)/right/enc.key $(EXPECT) jwe-cached-nokey $(call IMG,enc-jwe) right running '' Never
 	@echo "FINDING: a cached decrypted image runs without the key on the node"
 
-# Unpacked layers are plaintext in the node snapshotter. The snapshot of the
-# decrypted base layer is located through a temporary read-only view.
 plaintext-at-rest: cached-image
-	@n=$$($(KUBECTL) get node -l poc-key=right -o jsonpath='{.items[0].metadata.name}'); \
-	docker exec $$n ctr -n k8s.io snapshots rm poc-at-rest >/dev/null 2>&1 || true; \
-	docker exec $$n ctr -n k8s.io snapshots view poc-at-rest $(CHAIN) >/dev/null; \
-	dir=$$(docker exec $$n ctr -n k8s.io snapshots mounts /mnt poc-at-rest | grep -o '/var/lib/containerd/[^ ]*/fs'); \
-	docker exec $$n ctr -n k8s.io snapshots rm poc-at-rest >/dev/null; \
-	v=$$(docker exec $$n cat $$dir/etc/alpine-release); \
-	[ -n "$$v" ] || { echo "[FAIL] no plaintext found in $$dir"; exit 1; }; \
-	echo "FINDING: plaintext on $$n: $$dir/etc/alpine-release = $$v"
+	@$(NODE) plaintext-at-rest
 
 # The hsm node decrypts through the HSM only; it has no key file.
 hsm-tests: setup
@@ -296,55 +271,21 @@ hsm-tests: setup
 	@echo "The recipient type is fixed at encryption: a jwe-only image fails on the hsm node:"
 	@$(call clear,hsm)
 	@$(EXPECT) jwe-on-hsm $(call IMG,enc-jwe) hsm pullfail $(NOKEY_ERR)
+	@echo "Without the token the pull fails:"
 	@$(call clear,hsm)
 	@docker exec $(HSM_NODE) softhsm2-util --delete-token --token poc >/dev/null
 	@$(EXPECT) pkcs11-token-removed $(call IMG,enc-pkcs11) hsm pullfail 'Could not find a pkcs11 key|$(EMPTY_DIFF)' || \
-		{ $(MAKE) -s --no-print-directory hsm-node; exit 1; }
-	$(hsm-token)
+		{ $(NODE) hsm-token; exit 1; }
+	@$(NODE) hsm-token
 	@echo "FINDING: without the OCICRYPT_CONFIG file a PKCS#11 key file breaks all"
 	@echo "         decryption on the node, key files included; the documented"
 	@echo "         /etc/ocicrypt-pkcs11.conf is not read:"
 	@$(call clear,hsm)
-	@install -m 600 $(KEYS)/enc.key $(NODES)/hsm/enc.key
-	@docker exec $(HSM_NODE) mv /etc/containerd/ocicrypt/ocicrypt.conf /etc/containerd/ocicrypt/ocicrypt.conf.off
-	@restore() { docker exec $(HSM_NODE) mv /etc/containerd/ocicrypt/ocicrypt.conf.off \
-		/etc/containerd/ocicrypt/ocicrypt.conf; rm -f $(NODES)/hsm/enc.key; }; \
-	docker exec $(HSM_NODE) test -f /etc/ocicrypt-pkcs11.conf || { restore; exit 1; }; \
-	$(EXPECT) jwe-hsm-no-config $(call IMG,enc-jwe) hsm pullfail 'No ocicrypt config file was found' || \
-		{ restore; exit 1; }; \
-	restore
+	@$(NODE) hsm-no-config $(call IMG,enc-jwe)
 
-# A new key period on the hsm node: the next image key reaches the token
-# wrapped, the node holds both periods' keys, and destroying the old key in
-# the token retires the old period's images. Ends with the token as hsm-node
-# leaves it.
-P11 = docker exec $(HSM_NODE) pkcs11-tool --module /usr/lib/softhsm/libsofthsm2.so \
-	--token-label poc --login --pin $(HSM_PIN)
-PERIOD_RESET = docker exec $(HSM_NODE) softhsm2-util --delete-token --token poc >/dev/null; \
-	rm -f $(NODES)/hsm/next.yaml; $(MAKE) -s --no-print-directory hsm-node
 key-period-tests: setup
-	@echo "FINDING: SoftHSM2 2.6.1 cannot unwrap a wrapped RSA 4096 key; the next"
-	@echo "         period's image key is RSA 3072:"
-	@if out=$$(./hsm-deliver.sh $(HSM_NODE) $(HSM_PIN) $(KEYS)/wrong.key wrong 03 2>&1); then \
-		echo "[FAIL] wrapped RSA 4096 key accepted"; $(PERIOD_RESET); exit 1; fi; \
-	grep -q CKR_GENERAL_ERROR <<<"$$out" || { echo "[FAIL] wrapped RSA 4096 key: $$out"; exit 1; }; \
-	echo "[OK] wrapped RSA 4096 key refused, matched /CKR_GENERAL_ERROR/"
-	@./hsm-deliver.sh $(HSM_NODE) $(HSM_PIN) $(KEYS)/next.key next 02
-	@sed 's/object=enc;/object=next;/' $(NODES)/hsm/enc.yaml > $(NODES)/hsm/next.yaml
-	@echo "Both periods' keys on the node, both releases run:"
-	@$(call clear,hsm)
-	@$(EXPECT) period1-on-hsm $(call IMG,enc-pkcs11) hsm running || { $(PERIOD_RESET); exit 1; }
-	@$(call clear,hsm)
-	@$(EXPECT) period2-on-hsm $(call IMG,enc-next) hsm running || { $(PERIOD_RESET); exit 1; }
-	@echo "The old key destroyed in the token, its URI file left: the old release"
-	@echo "no longer pulls, the new one does:"
-	@$(P11) --delete-object --type privkey --label enc >/dev/null 2>&1
-	@$(call clear,hsm)
-	@$(EXPECT) period1-retired $(call IMG,enc-pkcs11) hsm pullfail "Could not find any object with label 'enc'|$(subst ",\",$(EMPTY_DIFF))" || \
-		{ $(PERIOD_RESET); exit 1; }
-	@$(call clear,hsm)
-	@$(EXPECT) period2-after-retire $(call IMG,enc-next) hsm running || { $(PERIOD_RESET); exit 1; }
-	@$(PERIOD_RESET)
+	@$(NODE) hsm-rsa4096
+	@$(NODE) key-period $(call IMG,enc-pkcs11) $(call IMG,enc-next)
 
 # The provider node has no key file: ctd-decoder runs the provider command,
 # which unwraps the layer key with the KMS key. Removing the node's KMS key
@@ -357,25 +298,11 @@ provider-tests: setup
 	@echo "With the KMS unreachable the pull fails, with the provider's error or the"
 	@echo "empty-stream diff ID mismatch in the pod event:"
 	@$(call clear,provider)
-	@mv $(NODES)/provider-kms/$(KMS_KEY).key $(NODES)/provider-kms.off
-	@$(EXPECT) provider-kms-down $(call IMG,enc-provider) provider pullfail 'KMS unavailable|wrong diff id "sha256:e3b0c442' || \
-		{ mv $(NODES)/provider-kms.off $(NODES)/provider-kms/$(KMS_KEY).key; exit 1; }
-	@mv $(NODES)/provider-kms.off $(NODES)/provider-kms/$(KMS_KEY).key
+	@$(NODE) without $(NODES)/provider-kms/$(KMS_KEY).key \
+		$(EXPECT) provider-kms-down $(call IMG,enc-provider) provider pullfail 'KMS unavailable|$(EMPTY_DIFF)'
 	@echo "FINDING: ocicrypt hands the provider every private key file on the node:"
 	@$(call clear,provider)
-	@install -m 600 $(KEYS)/enc.key $(NODES)/provider/enc.key
-	@install -m 600 $(KEYS)/alt.key $(NODES)/provider/alt.key
-	@docker exec $(PROVIDER_NODE) sh -c ': > /var/log/poc-keyprovider.log'
-	@$(EXPECT) provider-with-key-files $(call IMG,enc-provider) provider running || \
-		{ rm -f $(NODES)/provider/enc.key $(NODES)/provider/alt.key; exit 1; }
-	@rm -f $(NODES)/provider/enc.key $(NODES)/provider/alt.key
-	@log=$$(docker exec $(PROVIDER_NODE) cat /var/log/poc-keyprovider.log); \
-	grep -q 'privkeys=2:' <<<"$$log" || { echo "[FAIL] provider did not receive 2 private keys: $$log"; exit 1; }; \
-	for k in enc alt; do \
-		want=$$(sha256sum $(KEYS)/$$k.key | cut -c1-16); \
-		grep -q "sha256:$$want" <<<"$$log" || { echo "[FAIL] provider did not receive $$k.key"; exit 1; }; \
-	done; \
-	echo "[OK] provider received both key files from the key directory, enc.key and alt.key"
+	@$(NODE) provider-keys $(call IMG,enc-provider)
 
 # Post-quantum: the provider node unwraps with its X-Wing private key.
 pq-tests: setup
@@ -384,39 +311,22 @@ pq-tests: setup
 	@$(call clear,right)
 	@$(EXPECT) pq-on-right $(call IMG,enc-pq) right pullfail $(NOKEY_ERR)
 	@$(call clear,provider)
-	@mv $(NODES)/provider-pq/$(PQ_KEY).key $(NODES)/provider-pq.off
-	@$(EXPECT) pq-key-removed $(call IMG,enc-pq) provider pullfail '$(PQ_KEY).key: no such file|wrong diff id "sha256:e3b0c442' || \
-		{ mv $(NODES)/provider-pq.off $(NODES)/provider-pq/$(PQ_KEY).key; exit 1; }
-	@mv $(NODES)/provider-pq.off $(NODES)/provider-pq/$(PQ_KEY).key
+	@$(NODE) without $(NODES)/provider-pq/$(PQ_KEY).key \
+		$(EXPECT) pq-key-removed $(call IMG,enc-pq) provider pullfail '$(PQ_KEY).key: no such file|$(EMPTY_DIFF)'
 	@echo "FINDING: an X-Wing private key in the standard key directory breaks all"
 	@echo "         decryption on the node, jwe key files included:"
 	@$(call clear,provider)
-	@install -m 600 $(KEYS)/enc.key $(NODES)/provider/enc.key
-	@install -m 600 $(PQ)/$(PQ_KEY).key $(NODES)/provider/$(PQ_KEY).key
-	@$(EXPECT) jwe-with-pq-key-file $(call IMG,enc-jwe) provider pullfail 'Unknown decryption key type|wrong diff id "sha256:e3b0c442' || \
-		{ rm -f $(NODES)/provider/enc.key $(NODES)/provider/$(PQ_KEY).key; exit 1; }
-	@rm -f $(NODES)/provider/enc.key $(NODES)/provider/$(PQ_KEY).key
+	@$(NODE) with $(NODES)/provider $(KEYS)/enc.key $(PQ)/$(PQ_KEY).key -- \
+		$(EXPECT) jwe-with-pq-key-file $(call IMG,enc-jwe) provider pullfail 'Unknown decryption key type|$(EMPTY_DIFF)'
 
-# The tpm node decrypts through the TPM only; it has no key file. Which RSA
-# sizes the software TPM takes is asserted: the TPM reports the parameters
-# it supports, and a wrapped RSA 4096 key fails at import.
+# The tpm node decrypts through the TPM only; it has no key file.
 tpm-tests: setup
-	@echo "FINDING: the software TPM takes RSA 2048 and 3072, not 4096: enc.key cannot"
-	@echo "         be imported; the TPM node holds the next period's RSA 3072 key:"
-	@s=$$(for b in 2048 3072 4096; do if docker exec $(TPM_NODE) tpm2_testparms -T tabrmd:bus_type=system rsa$$b \
-		>/dev/null 2>&1; then echo "$$b"; fi; done | paste -sd,); \
-	[ "$$s" = 2048,3072 ] || { echo "[FAIL] TPM RSA sizes: $$s"; exit 1; }; \
-	echo "[OK] TPM RSA sizes by tpm2_testparms: $$s"
-	@if out=$$(./tpm-deliver.sh "docker exec -i $(TPM_NODE) sh" $(TPM_IMAGE) $(HSM_PIN) $(KEYS)/wrong.key wrong 2>&1); then \
-		echo "[FAIL] wrapped RSA 4096 key imported into the TPM"; exit 1; fi; \
-	grep -q 'value is out of range' <<<"$$out" || { echo "[FAIL] wrapped RSA 4096 key: $$out"; exit 1; }; \
-	echo "[OK] wrapped RSA 4096 key refused by tpm2_import: value is out of range"
+	@$(NODE) tpm-sizes
 	@$(call clear,tpm)
 	@$(EXPECT) pkcs11-on-tpm $(call IMG,enc-next) tpm running
 	@$(call clear,tpm)
 	@$(EXPECT) jwe-on-tpm $(call IMG,enc-jwe) tpm pullfail $(NOKEY_ERR)
 
 clean:
-	-kind delete cluster --name $(CLUSTER)
+	-kind delete cluster --name $(CLUSTER) --kubeconfig $(KUBECONFIG)
 	-docker rmi $(HSM_IMAGE) $(TPM_IMAGE) >/dev/null 2>&1
-
