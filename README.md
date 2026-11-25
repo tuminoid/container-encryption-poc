@@ -194,7 +194,9 @@ finding with its test.
 ### Encryption and transport
 
 1. Encryption with `skopeo copy --encryption-key` works for `jwe` and `pkcs7`
-   recipients and for multiple recipients. skopeo does not warn when it leaves
+   recipients and for multiple recipients. A `pkcs7` recipient certificate
+   is never validated: an expired one that allows signatures only is
+   accepted. skopeo does not warn when it leaves
    an image unencrypted, so every encrypt is followed by
    `scripts/assert-encrypted.sh`.
 1. Recipients scale with the manifest: every layer carries a wrapped key per
@@ -420,6 +422,7 @@ the test.
 | A `jwe` recipient entry does not identify its key: headers `{"alg":"RSA-OAEP"}` only, no `kid`; the wrapped key length gives the RSA key size | `encrypt` `jwe-recipient` |
 | A classical recipient next to a post-quantum one voids the post-quantum protection: every recipient wraps the same layer key, so `enc.key` alone decrypts a `jwe` plus `pq` image, without any provider | `encrypt` `encrypt-pq` |
 | `pkcs7` decryption needs the recipient certificate next to the private key | `crio` `pkcs7-without-cert`; the certificate is installed with the key everywhere |
+| A `pkcs7` recipient certificate is never validated: an expired certificate whose key usage allows digital signatures only is accepted for encryption, so nothing in the tooling keeps signing keys out of encryption, and a CRL plays no part | `encrypt` `recipient-cert` |
 | CRI-O cannot pull an encrypted image by digest: `should be decrypted, but we can't modify the manifest: Destination specifies a digest`. Decryption rewrites the manifest, which a digest reference forbids | `crio` |
 | CRI-O, unlike containerd, decrypts even when the plaintext layers are present, so a node without the key cannot run the image | `crio` |
 | On CRI-O too, a cached decrypted image runs without the key and layers are plaintext in storage | `crio` |

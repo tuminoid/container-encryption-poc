@@ -78,6 +78,18 @@ pq_jwe() {
     ok "enc-pq-jwe decrypted with enc.key only"
 }
 
+# enc-signing is encrypted for signing.crt, which is expired and allows
+# digital signatures only.
+recipient_cert() {
+    local crt="${KEYS}/signing.crt"
+    ! openssl x509 -in "${crt}" -noout -checkend 0 >/dev/null || fail "signing.crt has not expired"
+    [[ "$(openssl x509 -in "${crt}" -noout -ext keyUsage | tail -1 | tr -d ' ')" == "DigitalSignature" ]] ||
+        fail "signing.crt allows more than digital signatures"
+    copy --decryption-key "${KEYS}/alt.key" --decryption-key "${crt}" "$(ref enc-signing)" "$(ref dec-signing)"
+    same_layers "$(ref dec-signing)" "$(ref plain)" || fail "dec-signing differs from plaintext"
+    ok "enc-signing: encrypted for an expired signing-only certificate, decrypts with its key"
+}
+
 multi_recipient() {
     local k
     for k in enc alt; do

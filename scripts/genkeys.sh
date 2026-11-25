@@ -8,6 +8,9 @@
 #                     recipient type. ocicrypt never validates it, so it is
 #                     self-signed.
 #   alt.key, alt.pub  second recipient, for multi-recipient tests
+#   signing.crt       alt.pub in a certificate unfit for encryption: key usage
+#                     digitalSignature only, and expired in 2021. signing-ca/
+#                     holds the openssl ca state that backdates it.
 #   wrong.key         unrelated key, for negative tests
 #   next.key, next.pub  image key of the next key period, RSA 3072: pkcs11-tool
 #                     0.26 and the software TPM cannot take an RSA 4096 key
@@ -59,6 +62,19 @@ rsa next 3072
     -addext "keyUsage=critical,keyEncipherment" \
     -addext "basicConstraints=critical,CA:FALSE" \
     -out enc.crt
+
+if [[ ! -f signing.crt ]]; then
+    mkdir -p signing-ca
+    touch signing-ca/index
+    openssl req -new -key alt.key -subj "/CN=signing@example.com" -out signing-ca/signing.csr
+    openssl ca -batch -selfsign -notext -keyfile alt.key -in signing-ca/signing.csr -out signing.crt \
+        -startdate 20200101000000Z -enddate 20210101000000Z -config <(printf '%s\n' \
+            '[ca]' 'default_ca = signing' \
+            '[signing]' 'database = signing-ca/index' 'new_certs_dir = signing-ca' 'rand_serial = yes' \
+            'default_md = sha256' 'policy = any' 'x509_extensions = leaf' \
+            '[any]' 'commonName = supplied' \
+            '[leaf]' 'keyUsage = critical,digitalSignature' 'basicConstraints = critical,CA:FALSE') 2>/dev/null
+fi
 
 [[ -f kp-tls/rogue.crt ]] && exit 0
 mkdir -p kp-tls

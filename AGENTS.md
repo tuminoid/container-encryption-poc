@@ -32,7 +32,7 @@ container-signing-poc and the combined POC, not here.
 
 | Path | Content |
 | -- | -- |
-| `keys/` | Generated key material, `keys/kms/` the keyprovider's KMS keys, `keys/pq/` its X-Wing key pair, `keys/many/` 99 extra recipient keys, `keys/kp-tls/` the key service TLS CA and certificates, git-ignored |
+| `keys/` | Generated key material, `keys/kms/` the keyprovider's KMS keys, `keys/pq/` its X-Wing key pair, `keys/many/` 99 extra recipient keys, `keys/kp-tls/` the key service TLS CA and certificates, `keys/signing-ca/` the state that backdates `signing.crt`, git-ignored |
 | `build/` | ctd-decoder, keyprovider, imgcrypt checkout, node files, manifests, git-ignored |
 | container `encryption-poc-registry` | Shared registry on `127.0.0.1:5010` |
 | kind cluster `encryption-poc` | Control plane plus nine workers, the `poc-key` cases, kubeconfig `build/kubeconfig` |

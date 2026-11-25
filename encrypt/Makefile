@@ -19,13 +19,13 @@ export REGISTRY REPO REGISTRY_NAME KEYS BUILD ASSERT PROVIDER PQ_CONF PQ_WRONG P
 	BUILD_REPO RELEASE_REPO SITE_RELEASE CHART_REF CHART_LAYER
 
 .PHONY: all check-tools setup test encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 \
-	encrypt-dual encrypt-next encrypt-provider encrypt-pq multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
+	recipient-cert encrypt-dual encrypt-next encrypt-provider encrypt-pq multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
 	app-plain encrypt-layers layers-plain many-keys many-recipients \
 	chart-artifact chart-image artifacts jwe-recipient scan rewrap layout promote \
 	provider-image pq-image layers-image many-image release-image
 
 all:
-	@echo "targets: test setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual"
+	@echo "targets: test setup encrypt-jwe encrypt-pkcs7 recipient-cert encrypt-pkcs11 encrypt-dual"
 	@echo "         encrypt-next encrypt-provider encrypt-pq multi-recipient decrypt"
 	@echo "         decrypt-expect-fail transport transport-docker-archive"
 	@echo "         app-plain encrypt-layers layers-plain many-keys many-recipients"
@@ -55,7 +55,7 @@ define docker-image
 		echo "OK: $(1) at $(REGISTRY)/$(REPO):$(1)"; }
 endef
 
-test: setup encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-next encrypt-provider encrypt-pq \
+test: setup encrypt-jwe encrypt-pkcs7 recipient-cert encrypt-pkcs11 encrypt-dual encrypt-next encrypt-provider encrypt-pq \
 	multi-recipient jwe-recipient decrypt \
 	decrypt-expect-fail transport transport-docker-archive encrypt-layers \
 	many-recipients artifacts scan rewrap layout promote
@@ -66,6 +66,14 @@ encrypt-jwe: setup
 
 encrypt-pkcs7: setup
 	$(call encrypt,enc-pkcs7,pkcs7,--encryption-key pkcs7:$(KEYS)/enc.crt)
+
+# ocicrypt checks neither the validity nor the key usage of a pkcs7
+# recipient certificate.
+recipient-cert: setup
+	@echo "FINDING: a pkcs7 recipient certificate is never validated: an expired certificate"
+	@echo "         that allows digital signatures only is accepted for encryption:"
+	$(call encrypt,enc-signing,pkcs7,--encryption-key pkcs7:$(KEYS)/signing.crt)
+	@$(CASES) recipient-cert
 
 # pkcs11 recipients take the plain public key: the build side needs no HSM.
 # ocicrypt still requires a PKCS#11 configuration to encrypt; "internal" is
