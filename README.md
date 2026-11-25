@@ -9,7 +9,7 @@ registries and on the way to an operator, and still run on Kubernetes using
 only upstream open source tools? This POC answers that end to end, and
 records where it breaks. Signing is out of scope here:
 [container-signing-poc](https://github.com/tuminoid/container-signing-poc)
-covers it, and a combined POC brings both together.
+covers it.
 
 Yes, with conditions:
 
@@ -45,6 +45,60 @@ flowchart LR
     build-->enc-->reg-->adm-->node-->run
 ```
 
+## How image encryption works
+
+An encrypted image is an ordinary OCI image whose layer blobs are encrypted.
+The manifest and the image config stay plaintext, so registries, copy tools
+and admission handle the image without a key. The format is
+[ocicrypt](https://github.com/containers/ocicrypt)'s, which skopeo,
+containerd's `ctd-decoder` and CRI-O all use:
+
+1. Each layer is encrypted with a random key of its own, the layer key, and
+   its media type gets the suffix `+encrypted`.
+1. The layer key is wrapped once for every recipient and stored in the
+   layer's annotations in the manifest, one annotation per scheme: `jwe`,
+   `pkcs7` and `pkcs11` wrap it to an RSA public key, a `provider` recipient
+   leaves the wrap to a keyprovider, here to a KMS key or a post-quantum key.
+1. At pull, the runtime unwraps the layer key with a key it holds for one of
+   the recipients, decrypts the layer and unpacks it. From then on the layer
+   is plaintext in the node's storage.
+
+```mermaid
+flowchart LR
+    subgraph build[Build side: public keys or KMS wrap access]
+        layer(Plaintext layer)
+        lk(Random layer key)
+    end
+    subgraph image[Encrypted image]
+        manifest(Manifest, plaintext: layer digests, media types +encrypted, wrapped layer keys)
+        config(Config, plaintext: diff IDs of the plaintext layers)
+        blob(Layer blobs: ciphertext)
+    end
+    subgraph node[Node runtime]
+        key(Key: file, PKCS#11 token, keyprovider or key service)
+        unwrap(Unwrap the layer key)
+        dec(Decrypt and unpack: plaintext in node storage)
+    end
+    layer-->blob
+    lk-->blob
+    lk-->|wrapped per recipient|manifest
+    manifest-->unwrap
+    key-->unwrap
+    unwrap-->dec
+    blob-->dec
+```
+
+Where a node keeps the key that unwraps:
+
+| Key on the node | The node holds | Proven by |
+| -- | -- | -- |
+| Key file | The private key in the runtime's key directory | `k8s` `decrypt-tests`, `crio` |
+| PKCS#11 token, an HSM or a TPM | A `pkcs11:` URI with the PIN; the token holds the key and unwraps | `k8s` `hsm-tests`, `tpm-tests`, `crio` `distro-tests` |
+| Keyprovider command | A command ocicrypt runs per layer, with its own key or KMS access | `k8s` `provider-tests`, `pq-tests` |
+| Key service | A client certificate; a gRPC service unwraps over mutual TLS | `target` `key-service-tests` |
+
+The terms used here are in [Terms](#terms).
+
 ## Quick start
 
 On a Linux host with Docker:
@@ -71,7 +125,8 @@ Each check prints one line:
 
 A green run ends with `[OK] all POC tests done, see findings above`.
 
-The clusters, VMs and registry stay up after the run for inspection. Remove
+The clusters, VMs and registry stay up after the run for inspection;
+[AGENTS.md](AGENTS.md) "State" lists them with their ports and paths. Remove
 everything with:
 
 ```bash
@@ -108,41 +163,11 @@ when it already exists. Every target is idempotent; a second run re-uses the
 encrypted images, clusters, VMs and Kyverno installs.
 
 ```bash
-make test           # everything below, in order
-
-# encrypt: skopeo and ocicrypt only, no cluster.
-# Shows encryption for jwe, pkcs7, pkcs11, jwe plus pkcs11 of the same key
-# pair, a KMS keyprovider, a post-quantum keyprovider, two and 100
-# recipients and the manifest size limit, a decrypt round trip that restores
-# the exact plaintext layers, wrong and missing keys, that recipients are
-# fixed at encryption, per-layer encryption, that oci-archive keeps the
-# digest while docker-archive refuses encrypted images, a release of several
-# images as one OCI layout, encryption on promotion, that a Helm chart cannot
-# be encrypted as an OCI artifact, what a jwe recipient entry reveals, and
-# what a vulnerability scanner reports without the key.
-make -C encrypt test
-
-# k8s: kind cluster with nine containerd workers. Shows which nodes can run
-# an encrypted image (key, wrong key, no key, Transfer Service, explicit
-# local pull, plaintext layers already present, key in a SoftHSM2 token or a
-# software TPM, keyprovider with a KMS key or a post-quantum key), a key
-# period change with the new key delivered wrapped into the token, cached
-# images and plaintext at rest.
-make -C k8s test
-
-# crio: Ubuntu VM with CRI-O. Shows CRI-O decryption with key files and its
-# limits: no digest references, no PKCS#11 in the release binary; both
-# keyprovider modes work. A second VM runs the same CRI-O version from the
-# Arch Linux package, dynamically linked, and decrypts with the key in a
-# SoftHSM2 token and in a software TPM.
-make -C crio test
-
-# target: the target level on both runtimes, a three-node kind cluster and
-# a kubeadm cluster on the CRI-O VM with a joined worker VM. Shows nodes set
-# up by a DaemonSet only, tainted until then, decryption through a key
-# service over mutually authenticated TLS with no key on the node, a policy
-# for encrypted images only, and the whole flow in order.
-make -C target test
+make test              # everything below, in order
+make -C encrypt test   # encryption, recipients, transport, what an image reveals; no cluster
+make -C k8s test       # containerd nodes in kind: key file, HSM, TPM, keyprovider
+make -C crio test      # CRI-O in VMs: the release binary and the Arch Linux package
+make -C target test    # both runtimes, set up by Kubernetes workloads only
 
 # Single cases inside a directory, for example:
 make -C k8s decrypt-tests       # node cases only
@@ -162,6 +187,11 @@ make clean          # deletes the clusters, VMs, registry, keys/ and build/
 `make -C <dir>` without a target lists the targets of that directory.
 
 ## What the POC shows
+
+Grouped by area; the [Findings](#findings) table below lists every asserted
+finding with its test.
+
+### Encryption and transport
 
 1. Encryption with `skopeo copy --encryption-key` works for `jwe` and `pkcs7`
    recipients and for multiple recipients. skopeo does not warn when it leaves
@@ -205,11 +235,39 @@ make clean          # deletes the clusters, VMs, registry, keys/ and build/
    KMS key of the keyprovider, then exported as an `oci-archive` and
    imported at the site with the digest kept; the site copy decrypts to the
    build layers.
+
+### containerd
+
+The decision a containerd node makes for an encrypted layer at pull:
+
+```mermaid
+flowchart TD
+    pull(Kubelet pulls an encrypted image)
+    path{Pull path}
+    transfer(Transfer Service, the default since 2.1: fails, though the node has the key)
+    have{Plaintext layer already on the node, by diff ID}
+    skip(Unpack skipped: runs without decrypting, even without a key)
+    key{Usable key for a recipient}
+    fail(Pull fails; the error varies)
+    run(ctd-decoder decrypts; plaintext layer in the snapshotter; runs)
+
+    pull-->path
+    path-->|default|transfer
+    path-->|use_local_image_pull = true, or kind's fallback|have
+    have-->|yes|skip
+    have-->|no|key
+    key-->|no|fail
+    key-->|yes|run
+```
+
 1. containerd decrypts at pull with stock stream processors, upstream
    `ctd-decoder` and a key file in `/etc/containerd/ocicrypt/keys`. No other
    node software is needed, but containerd 2.1+ must be configured with
    `use_local_image_pull = true` in a version 3 or later configuration. Pods on
    nodes with the wrong or no key fail to pull.
+
+### HSM and TPM
+
 1. With PKCS#11 the containerd node holds no key file, only a `pkcs11:` URI
    into an HSM token; SoftHSM2 stands in for the HSM. Encryption for a
    `pkcs11` recipient needs only the public key. One image encrypted for
@@ -238,6 +296,9 @@ make clean          # deletes the clusters, VMs, registry, keys/ and build/
    the dynamically linked CRI-O decrypt with a `pkcs11:` URI, as with
    SoftHSM2. The TPM takes RSA 2048 and 3072 keys, not RSA 4096: the TPM
    node holds the next period's RSA 3072 key.
+
+### Keyprovider and post-quantum
+
 1. A keyprovider, here `keyprovider/`, a small Go command that wraps the
    layer key with AES-256-GCM under a KMS key, replaces node keys entirely:
    the node holds only the provider and its configuration, and the image
@@ -255,9 +316,35 @@ make clean          # deletes the clusters, VMs, registry, keys/ and build/
    own directory. Both runtimes decrypt. A post-quantum image is only
    protected as such when it has no other recipient: a `jwe` recipient next
    to it lets the RSA key alone decrypt.
+
+### CRI-O
+
 1. CRI-O decrypts with a key file in `/etc/crio/keys`, but only for images
    pulled by tag. Unlike containerd it decrypts even when the plaintext
    layers are already on the node.
+
+### Target level: Kubernetes workloads only
+
+How a node of `target/` gets set up and decrypts, on either runtime:
+
+```mermaid
+sequenceDiagram
+    participant N as Node, joins tainted
+    participant D as node-setup DaemonSet
+    participant P as Workload pod
+    participant R as Runtime and ocicrypt
+    participant K as Key service, control plane
+    N->>D: DaemonSet pod tolerates the setup taint
+    D->>N: ctd-decoder and containerd configuration, or the CRI-O drop-in, plus keyprovider configuration and client certificate
+    D->>N: restart the runtime if changed, lift the taint
+    P->>N: scheduled once the taint is gone
+    N->>R: pull the encrypted image
+    R->>K: UnWrapKey over TLS 1.3 with the client certificate
+    K->>K: unwrap the layer key with the KMS key from its Secret
+    K->>R: layer key
+    R->>N: decrypt, unpack, run
+```
+
 1. On the target level nothing reaches a node by hand, and both runtimes
    pass the same cases. `target/` runs a three-node kind cluster on the
    stock node image, and a kubeadm cluster on the CRI-O VM with a second VM
@@ -299,6 +386,9 @@ make clean          # deletes the clusters, VMs, registry, keys/ and build/
    `required` off, or Kyverno denies every image the policy verifies no
    signature for. It cannot cover the namespace of the node setup and the
    key service, whose images must run before any key is in place.
+
+### What an encrypted image reveals
+
 1. Without the key a scanner sees nothing: trivy fails on an encrypted
    layer. Its cache, though, is keyed by the diff IDs in the image config,
    which stays unencrypted, so after a scan of the plaintext image trivy
@@ -351,14 +441,46 @@ the test.
 
 ## How it is built
 
+What a run builds on the host, with the ports it uses:
+
+```mermaid
+flowchart LR
+    subgraph host[Host, no root]
+        reg(Registry container, 127.0.0.1:5010)
+        tools(skopeo, the keyprovider, keys/ and build/)
+        subgraph kind1[kind cluster encryption-poc]
+            w1(Nine containerd workers, one per poc-key case)
+        end
+        subgraph kind2[kind cluster encryption-poc-target]
+            w2(Control plane with the key service, two tainted workers)
+        end
+        subgraph vms[QEMU VMs, user networking]
+            cp(crio-poc: CRI-O and the kubeadm control plane, SSH 2210, API 2213)
+            wk(crio-worker-poc: CRI-O worker, SSH 2212)
+            arch(crio-arch-poc: Arch Linux CRI-O package, SSH 2211)
+        end
+    end
+    tools-->reg
+    reg-->|kind network|w1
+    reg-->|kind network|w2
+    reg-->|10.0.2.2:5010|cp
+    reg-->|10.0.2.2:5010|wk
+    reg-->|10.0.2.2:5010|arch
+    cp<-->|UDP 2220 and 2221|wk
+```
+
 | Directory | Content |
 | -- | -- |
-| `encrypt/` | Encrypt, assert, decrypt round trip, negative cases, re-encryption, transport, a release as one OCI layout, encryption on promotion, per-layer encryption of `app/`, many recipients on the ten-layer `layers/`, the Helm chart in `chart/`, recipient entries, scanning |
-| `k8s/` | kind cluster with decrypting containerd nodes; `hsm/` and `tpm/` derive the node images with SoftHSM2 and a software TPM, `hsm-deliver.sh` and `tpm-deliver.sh` deliver a key wrapped into their tokens |
-| `keyprovider/` | Keyprovider command, Go standard library only: `kms` mode with a key directory standing in for the KMS, `pq` mode with X-Wing HPKE, `keygen`, and `serve`, the `kms` mode as a gRPC key service with mutual TLS |
-| `crio/` | Ubuntu 24.04 QEMU VM with CRI-O, and the kubeadm cluster on it with the worker VM `target/` joins; an Arch Linux VM with the distribution's CRI-O package |
-| `target/` | The target level on both runtimes: the node-setup DaemonSet and its script, the key service manifests, the encryption policy, the tools image, the cases |
-| `scripts/` | Key generation, encryption assertion |
+| `encrypt/` | Encryption with skopeo: the images in `Makefile`, the checks in `cases.sh`; the product image in `app/`, the ten-layer image in `layers/`, the Helm chart in `chart/` |
+| `k8s/` | The kind cluster of decrypting containerd nodes: `node.sh` sets nodes up and runs the cases that change a node, `expect-pod.sh` runs a pod and asserts its outcome, `clear-node.sh` removes its images first; `hsm/` and `tpm/` derive the node images with SoftHSM2 and a software TPM, `hsm-deliver.sh` and `tpm-deliver.sh` deliver a key wrapped into their tokens |
+| `keyprovider/` | Keyprovider command, Go standard library only: `kms` mode with a key directory standing in for the KMS, `pq` mode with X-Wing HPKE, `keygen`, and `serve`, the `kms` unwrap as a gRPC key service with mutual TLS |
+| `crio/` | The CRI-O VMs: `vm.sh` runs them, `vm-setup.sh` provisions them over SSH with the files in `files/`, `cases.sh` runs the cases inside them with `crictl` |
+| `target/` | The target level on both runtimes: `node-setup.sh` and its DaemonSet, the key service manifests, `policy.sh` for the encryption policy, the tools image, `cases.sh` for the cases |
+| `scripts/` | `genkeys.sh` for every key, `assert-encrypted.sh` after every encrypt |
+
+The Makefiles hold the order and the images; each case is a function of a
+script, so it reads and runs as plain shell. Every script names its usage
+and environment in its header.
 
 Workers in the kind cluster, selected by the `poc-key` node label:
 
@@ -377,10 +499,10 @@ Workers in the kind cluster, selected by the `poc-key` node label:
 The CRI-O VMs run with QEMU user networking, so they need no root on the
 host; inside them the registry is `10.0.2.2:5010`. Runtime cases drive
 CRI-O with `crictl`, the CRI `PullImage` path the kubelet uses. For
-`target/` the first VM also runs a kubeadm cluster (Kubernetes 1.37.2) on
-the same CRI-O; its worker VM reaches the control plane over a
-point-to-point link of UDP datagrams on the host, again without root, and
-each node routes the other's pod subnet over it.
+`target/` the first VM also runs a kubeadm cluster on the same CRI-O; its
+worker VM reaches the control plane over a point-to-point link of UDP
+datagrams on the host, again without root, and each node routes the
+other's pod subnet over it.
 
 In `k8s/` and `crio/` keys reach nodes as plain files at the runtime
 default path, through bind mounts or SSH; on real platforms the node
@@ -388,13 +510,22 @@ configuration mechanism (MachineConfig, Cluster API `KubeadmConfig` files,
 Ignition) writes the same file. In `target/` the node-setup DaemonSet does
 it, from Secrets.
 
-Pinned components: `registry:3.1.2`, `alpine:3.22` by digest, imgcrypt
-`ctd-decoder` v2.0.3 built from source with cgo, Kyverno v1.20.0 release
-manifest by checksum, Ubuntu 24.04 cloud image 20261017 and the CRI-O v1.37.3
-release bundle by checksum, SoftHSM2 2.6.1-3 and OpenSC 0.26.1-2 (Debian) on
-the `hsm` node, swtpm 0.7.1-1.5, tpm2-abrmd 3.0.0-1.2 and tpm2-pkcs11
-1.9.1-0.1 (Debian) on the `tpm` node, and SoftHSM2 2.6.1-2.2ubuntu3 in the VM
-by package version, the Arch Linux cloud image 20261115.625457 by checksum
-with packages from the Arch Linux Archive snapshot of 2026-11-15 listed in
-`crio/Makefile`, trivy 0.76.2, busybox 1.37.0 and `kubectl` 1.37.2 for the
-tools image, all by digest.
+Every component is pinned, images by digest, downloads by checksum,
+packages by version; the pins are in the Makefiles and Dockerfiles.
+
+## Terms
+
+| Term | Meaning |
+| -- | -- |
+| Layer key | The random AES-256 key one layer is encrypted with |
+| Recipient | A party a layer key is wrapped for; one annotation entry per recipient and layer |
+| `jwe`, `pkcs7` | ocicrypt recipients for an RSA key pair: JSON Web Encryption, or PKCS#7 with a certificate |
+| `pkcs11` | A recipient whose private key stays in a PKCS#11 token, an HSM or a TPM |
+| Keyprovider | A command or gRPC service ocicrypt calls to wrap and unwrap layer keys, `provider:<name>` recipients |
+| Key service | The keyprovider as a network service, here over TLS 1.3 with client certificates |
+| `ctd-decoder` | imgcrypt's stream processor that decrypts layers for containerd |
+| Transfer Service, local pull path | containerd's two image pull implementations; only the local one decrypts |
+| Diff ID | The digest of an uncompressed layer, listed in the plaintext image config |
+| Snapshotter | containerd's storage of unpacked layers |
+| X-Wing, HPKE | A hybrid post-quantum KEM, ML-KEM-768 plus X25519, and the public key encryption scheme built on it |
+| Key period | The lifetime of an image key; a new period means a new key delivered to sites |

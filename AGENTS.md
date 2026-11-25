@@ -21,6 +21,9 @@ container-signing-poc and the combined POC, not here.
 1. Pin versions: images by digest, downloads by checksum, sources by tag.
 1. A finding is asserted by a test and printed with a `FINDING:` line, so an
    upstream behaviour change fails the build.
+1. Makefiles hold the order, the images and short recipes; the logic of a
+   case goes in a function of the directory's script, so it reads as plain
+   shell.
 1. `make lint` passes: shellcheck on scripts, gofmt and go vet on Go,
    markdownlint-cli2 on Markdown.
    Plain ASCII, no emojis, Mermaid instead of ASCII art.
