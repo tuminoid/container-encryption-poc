@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Deliver a private image key into the SoftHSM2 token "poc" on a kind node,
-# wrapped, as HSMs import keys. The token generates an import key pair whose
-# private half never leaves it. The issuer wraps a one-time AES-256 transport
-# key to the import public key, and the image key under the transport key with
-# AES key wrap with padding (RFC 5649); the token unwraps both and keeps the
-# image key sensitive. The image key is never in plaintext on the node.
+# Deliver a customer key into the SoftHSM2 token "poc" on a kind node,
+# wrapped, as HSMs import keys. The token generates the delivery key pair,
+# whose private half never leaves it. The issuer wraps a one-time AES-256
+# transport key to the delivery public key, and the customer key under the
+# transport key with AES key wrap with padding (RFC 5649); the token unwraps
+# both and keeps the customer key sensitive. The customer key is never in
+# plaintext on the node.
 #
 # The transport key is wrapped with RSA PKCS#1 v1.5: pkcs11-tool 0.26 sends no
 # OAEP parameters on unwrap, which SoftHSM2 rejects. A real HSM takes both in
 # one step, CKM_RSA_AES_KEY_WRAP, which SoftHSM2 2.6 lacks. pkcs11-tool 0.26
-# cannot unwrap an RSA 4096 key, see key-period-tests in the Makefile.
+# cannot unwrap an RSA 4096 key, see key-change-tests in the Makefile.
 #
 # usage: hsm-deliver.sh <node> <pin> <private key file> <label> <id>
 #   Does nothing when the token already holds a private key <label>.

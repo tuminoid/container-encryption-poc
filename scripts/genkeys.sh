@@ -12,7 +12,7 @@
 #                     digitalSignature only, and expired in 2021. signing-ca/
 #                     holds the openssl ca state that backdates it.
 #   wrong.key         unrelated key, for negative tests
-#   next.key, next.pub  image key of the next key period, RSA 3072: pkcs11-tool
+#   next.key, next.pub  customer key that replaces enc.key, RSA 3072: pkcs11-tool
 #                     0.26 and the software TPM cannot take an RSA 4096 key
 #                     wrapped
 #

@@ -93,7 +93,7 @@ encrypt-pkcs11: setup
 encrypt-dual: setup
 	$(call encrypt,enc-dual,jwe pkcs11,--encryption-key jwe:$(KEYS)/enc.pub --encryption-key pkcs11:$(KEYS)/enc.pub)
 
-# The release of the next key period, encrypted to its image key.
+# A release encrypted to the customer key that replaces enc.key, next.pub.
 encrypt-next: setup
 	$(call encrypt,enc-next,pkcs11,--encryption-key pkcs11:$(KEYS)/next.pub)
 

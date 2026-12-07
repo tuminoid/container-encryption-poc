@@ -33,11 +33,11 @@ build:
 move:
 	$(MAKE) -C encrypt transport transport-docker-archive layout
 
-# Keys: an HSM and a TPM holding the image key, delivered wrapped, a key
-# period change, the post-quantum wrap
+# Keys: an HSM and a TPM holding the customer key, delivered wrapped, a
+# customer key replaced, the post-quantum wrap
 node-keys:
 	$(MAKE) -C encrypt encrypt-pq
-	$(MAKE) -C containerd hsm-tests key-period-tests tpm-tests pq-tests
+	$(MAKE) -C containerd hsm-tests key-change-tests tpm-tests pq-tests
 	$(MAKE) -C crio distro-tests
 
 # Nodes: what containerd and CRI-O do with an encrypted image at pull, with a

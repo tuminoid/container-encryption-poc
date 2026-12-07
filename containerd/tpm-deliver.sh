@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Deliver a private image key into the TPM of a node, wrapped, and expose it
+# Deliver a customer key into the TPM of a node, wrapped, and expose it
 # as a PKCS#11 token through tpm2-pkcs11. The TPM's storage key, a primary
 # key persisted at 0x81000001, never leaves it; only its public part goes to
-# the issuer. The issuer duplicates the image key to it offline, with
+# the issuer. The issuer duplicates the customer key to it offline, with
 # tpm2-tools and no TPM (tcti=none): the key is encrypted under a seed that
 # only the storage key decrypts. The TPM imports the blob, and tpm2_ptool
 # links the imported key into the token "poc" of the tpm2-pkcs11 store. The
-# image key is never in plaintext on the node.
+# customer key is never in plaintext on the node.
 #
 # usage: tpm-deliver.sh <node shell> <issuer image> <pin> <private key file> <label>
 #   node shell    runs a root shell reading its script from stdin on the

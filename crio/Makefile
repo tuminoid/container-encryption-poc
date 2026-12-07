@@ -206,8 +206,8 @@ arch-provision: arch-vm $(PROVIDER)
 	$(call crio-config,$(ARCH_VM))
 	@echo "OK: Arch Linux CRI-O package $$($(ARCH_VM) ssh 'pacman -Q cri-o') running in the second VM"
 
-# The TPM token gets the next period's key, RSA 3072, wrapped as on the kind
-# tpm node; the issuer side runs in the tpm node image.
+# The TPM token gets the replacement customer key, RSA 3072, wrapped as on
+# the kind tpm node; the issuer side runs in the tpm node image.
 distro-tests: arch-provision images keys provider
 	$(MAKE) -C ../encrypt encrypt-next
 	$(MAKE) -C ../containerd tpm-image

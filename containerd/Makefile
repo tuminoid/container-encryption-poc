@@ -11,7 +11,7 @@
 #             configuration: the setting a production node needs
 #   hsm       holds no key file: the key is in a SoftHSM2 token, the key
 #             directory holds only a pkcs11: URI. Runs the derived node image
-#             built from hsm/. The next key period's key arrives wrapped
+#             built from hsm/. A replacement customer key arrives wrapped
 #   provider  holds no key file: a keyprovider command unwraps the layer key
 #             with a KMS key, or with an X-Wing post-quantum private key in
 #             the provider's own directory, configured at the containerd
@@ -60,11 +60,11 @@ TPM_NODE = $(shell $(KUBECTL) get node -l poc-key=tpm -o jsonpath='{.items[0].me
 
 .PHONY: all check-tools setup images ctd-decoder hsm-image tpm-image node-files cluster \
 	transfer-node local-node hsm-node tpm-node test decrypt-tests cached-image \
-	plaintext-at-rest hsm-tests key-period-tests provider-tests pq-tests tpm-tests clean
+	plaintext-at-rest hsm-tests key-change-tests provider-tests pq-tests tpm-tests clean
 
 all:
 	@echo "targets: test setup decrypt-tests cached-image plaintext-at-rest hsm-tests"
-	@echo "         key-period-tests provider-tests pq-tests tpm-tests clean"
+	@echo "         key-change-tests provider-tests pq-tests tpm-tests clean"
 
 check-tools: check-base
 	$(call require,go,https://go.dev/doc/install)
@@ -202,7 +202,7 @@ hsm-node: cluster
 		exit 1; }
 	@$(NODE) hsm-token
 
-# The token holds the next period's image key, RSA 3072, delivered wrapped.
+# The token holds the replacement customer key, RSA 3072, delivered wrapped.
 tpm-node: cluster
 	@[ -n "$(TPM_NODE)" ] && [ "$$(docker inspect -f '{{.Config.Image}}' $(TPM_NODE))" = $(TPM_IMAGE) ] || { \
 		echo "[FAIL] no worker runs $(TPM_IMAGE); recreate the cluster: make -C containerd clean test"; exit 1; }
@@ -210,7 +210,7 @@ tpm-node: cluster
 
 setup: images cluster transfer-node local-node hsm-node tpm-node
 
-test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests key-period-tests provider-tests pq-tests \
+test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests key-change-tests provider-tests pq-tests \
 	tpm-tests
 	@echo "[OK] containerd: all tests passed"
 
@@ -283,9 +283,9 @@ hsm-tests: setup
 	@$(call clear,hsm)
 	@$(NODE) hsm-no-config $(call IMG,enc-jwe)
 
-key-period-tests: setup
+key-change-tests: setup
 	@$(NODE) hsm-rsa4096
-	@$(NODE) key-period $(call IMG,enc-pkcs11) $(call IMG,enc-next)
+	@$(NODE) key-change $(call IMG,enc-pkcs11) $(call IMG,enc-next)
 
 # The provider node has no key file: ctd-decoder runs the provider command,
 # which unwraps the layer key with the KMS key. Removing the node's KMS key

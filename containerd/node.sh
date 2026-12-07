@@ -8,7 +8,7 @@
 #        node.sh without <file> <command...>
 #        node.sh with <directory> <file>... -- <command...>
 #        node.sh hsm-no-config <image> | provider-keys <image>
-#        node.sh key-period <period 1 image> <period 2 image>
+#        node.sh key-change <old key image> <new key image>
 #        node.sh hsm-rsa4096 | tpm-sizes
 #
 # environment, exported by the Makefile: KUBECONFIG, KEYS, NODES, HSM_PIN,
@@ -78,7 +78,7 @@ local_node() {
 
 # The site imports the delivered private key into its HSM once; afterwards
 # the key exists only in the token. The PIN sits in the node key file. This
-# key is RSA 4096, which pkcs11-tool 0.26 cannot unwrap, see key-period, so
+# key is RSA 4096, which pkcs11-tool 0.26 cannot unwrap, see key-change, so
 # it is imported in plaintext.
 hsm_token() {
     local n
@@ -170,42 +170,43 @@ provider_keys() {
     ok "provider received both key files from the key directory, enc.key and alt.key"
 }
 
-# period_reset: the token as hsm-token leaves it
-period_reset() {
+# change_reset: the token as hsm-token leaves it
+change_reset() {
     docker exec "$(node hsm)" softhsm2-util --delete-token --token poc >/dev/null
     rm -f "${NODES}/hsm/next.yaml"
     hsm_token
 }
 
-# A new key period: the next image key reaches the token wrapped, the node
-# holds both periods' keys, and destroying the old key in the token retires
-# the old period's images. Ends with the token as hsm-token leaves it.
-key_period() {
+# A customer key replaced: the new key reaches the token wrapped, the node
+# holds the old and the new key, and destroying the old key in the token
+# retires the images encrypted to it. Ends with the token as hsm-token leaves
+# it.
+key_change() {
     local n old="$1" new="$2"
     n="$(node hsm)"
-    on_exit period_reset
+    on_exit change_reset
     "${HERE}/hsm-deliver.sh" "${n}" "${HSM_PIN}" "${KEYS}/next.key" next 02
     sed 's/object=enc;/object=next;/' "${NODES}/hsm/enc.yaml" >"${NODES}/hsm/next.yaml"
-    echo "Both periods' keys on the node, both releases run:"
+    echo "The old and the new customer key on the node, both releases run:"
     clear_node hsm
-    "${EXPECT}" period1-on-hsm "${old}" hsm running
+    "${EXPECT}" old-key-on-hsm "${old}" hsm running
     clear_node hsm
-    "${EXPECT}" period2-on-hsm "${new}" hsm running
+    "${EXPECT}" new-key-on-hsm "${new}" hsm running
     echo "The old key destroyed in the token, its URI file left: the old release"
     echo "no longer pulls, the new one does:"
     p11 "${n}" --delete-object --type privkey --label enc >/dev/null 2>&1
     clear_node hsm
-    "${EXPECT}" period1-retired "${old}" hsm pullfail \
+    "${EXPECT}" old-key-retired "${old}" hsm pullfail \
         "Could not find any object with label 'enc'|wrong diff id \"sha256:e3b0c442"
     clear_node hsm
-    "${EXPECT}" period2-after-retire "${new}" hsm running
+    "${EXPECT}" new-key-after-retire "${new}" hsm running
 }
 
 # A wrapped RSA 4096 key does not reach the SoftHSM2 token.
 hsm_rsa4096() {
     local out
     echo "FINDING: pkcs11-tool 0.26 reads at most 2048 bytes to unwrap, a wrapped RSA"
-    echo "         4096 key is 2384; the next period's image key is RSA 3072:"
+    echo "         4096 key is 2384; the replacement customer key is RSA 3072:"
     if out="$("${HERE}/hsm-deliver.sh" "$(node hsm)" "${HSM_PIN}" "${KEYS}/wrong.key" wrong 03 2>&1)"; then
         fail "wrapped RSA 4096 key accepted"
     fi
@@ -219,7 +220,7 @@ tpm_sizes() {
     local n sizes out
     n="$(node tpm)"
     echo "FINDING: the software TPM takes RSA 2048 and 3072, not 4096: enc.key cannot"
-    echo "         be imported; the TPM node holds the next period's RSA 3072 key:"
+    echo "         be imported; the TPM node holds the RSA 3072 replacement key:"
     sizes="$(for b in 2048 3072 4096; do
         if docker exec "${n}" tpm2_testparms -T tabrmd:bus_type=system "rsa${b}" >/dev/null 2>&1; then echo "${b}"; fi
     done | paste -sd,)"

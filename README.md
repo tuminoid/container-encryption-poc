@@ -20,14 +20,16 @@ covers it.
 Works, with upstream tools and no internet access at the site:
 
 - skopeo encrypts an image, multi-arch included, after build or on
-  promotion into the release repository, for one or more recipients, with
-  the build side holding public keys or KMS wrap access only.
+  promotion into the release repository, for a key set of customer keys, up
+  to 100 tested, with the build side holding public keys or KMS wrap access
+  only.
 - Encrypted images travel as registry copies, as an OCI archive, or a whole
   release as one OCI layout, with their digests kept and their layers
   encrypted everywhere.
 - containerd and CRI-O decrypt at pull with the key in a file, in an HSM or
   a TPM through PKCS#11, or behind a key service over mutual TLS, so no node
-  holds the image key; a post-quantum wrap works through the key service.
+  holds the customer key; a post-quantum wrap works through the key
+  service.
 - Kubernetes workloads alone set nodes up: a DaemonSet installs decryption,
   also on nodes already running workloads, and Kyverno 1.19.2 and 1.20.0
   admit only images whose every layer is encrypted, without a key.
@@ -47,10 +49,11 @@ Does not work, or only with conditions:
 - ocicrypt stops all decryption on a node over one key file it does not
   know, sends a key service every key file on the node, and has no
   post-quantum recipient of its own.
-- RSA 4096 image keys cannot be delivered wrapped into the tested HSM tool
+- RSA 4096 customer keys cannot be delivered wrapped into the tested HSM tool
   or the software TPM; RSA 3072 works everywhere tested.
-- Recipients are fixed at encryption, about 430 fit on a ten-layer image,
-  and Helm charts and other artifacts do not encrypt.
+- The key set is fixed at encryption and every image carries all of it:
+  about 430 keys fit on a ten-layer image. Helm charts and other artifacts
+  do not encrypt.
 - The key service's key, a Kubernetes Secret, is plaintext in etcd unless
   the API server encrypts Secrets at rest.
 
@@ -103,7 +106,7 @@ first:
 | -- | -- | -- | -- |
 | Encrypting a release | recipients, selected layers, multi-arch images, the link to the plaintext image, encryption on promotion, a scanner and the manifest without the key, artifacts | `build` | [encrypt](encrypt/Makefile) |
 | Moving | registry copies, an OCI archive, a release as one OCI layout, docker-archive refused | `move` | [encrypt](encrypt/Makefile) |
-| Keys | the key in an HSM and a TPM, delivered wrapped, a key period change, a post-quantum wrap | `node-keys` | [containerd](containerd/Makefile), [crio](crio/Makefile) |
+| Keys | the customer key in an HSM and a TPM, delivered wrapped, a key replaced, a post-quantum wrap | `node-keys` | [containerd](containerd/Makefile), [crio](crio/Makefile) |
 | Nodes | containerd and CRI-O at pull with a key file, a keyprovider or no key | `nodes` | [containerd](containerd/Makefile), [crio](crio/Makefile) |
 | Site | node setup by a DaemonSet, a key service, encrypted-only admission, Secrets at rest, the flow end to end, on both runtimes | `site` | [site](site/Makefile) |
 | Migration | an installed site moved from plaintext to encrypted images in place | `migration` | [site](site/Makefile) |
@@ -223,7 +226,7 @@ unless marked otherwise, so a behaviour change upstream fails the run.
 | Release images can be encrypted on promotion: the plaintext build image is copied into the release repository and encrypted on the way, for a KMS key of the keyprovider, then exported as an `oci-archive` and imported at the site with the digest kept; the site copy decrypts to the build layers | `encrypt` `promote` |
 | Encryption is not deterministic: each run draws new layer keys and gives a new digest. Encrypt once and keep the result | every `encrypt` target re-uses its image |
 | skopeo cannot add a recipient to an encrypted image: `--encryption-key and --decryption-key cannot be specified together`. Changing recipients means decrypt and re-encrypt, with new layer blobs and a new digest | `encrypt` `rewrap` |
-| Recipients scale with the manifest, under 1 KB per recipient and layer with RSA keys: a ten-layer image with 100 recipients, the matching key last, decrypts on both runtimes. Past 4 MiB, here 450 recipients on ten layers, `registry:3` refuses the manifest: `manifest invalid`, `http: request body too large` in the registry log | `encrypt` `many-recipients`; `containerd` `decrypt-tests`; `crio` |
+| A key set is a recipient per customer key, and recipients scale with the manifest, under 1 KB per recipient and layer with RSA keys: a ten-layer image encrypted to 100 keys, the matching key last, decrypts on both runtimes. Past 4 MiB, here 450 recipients on ten layers, `registry:3` refuses the manifest: `manifest invalid`, `http: request body too large` in the registry log | `encrypt` `many-recipients`; `containerd` `decrypt-tests`; `crio` |
 | skopeo refuses to encrypt a Helm chart artifact: `encryption specified but no counterpart for mediatype: "application/vnd.cncf.helm.chart.content.v1.tar+gzip"`; nothing is stored. Wrapped as the layer of a scratch image the chart encrypts, but Helm cannot pull it, `manifest does not contain minimum number of descriptors`: decryption is a separate operator step | `encrypt` `artifacts` |
 
 ### What an encrypted image reveals
@@ -249,10 +252,10 @@ unless marked otherwise, so a behaviour change upstream fails the run.
 | -- | -- |
 | With PKCS#11 the containerd node holds no key file, only a `pkcs11:` URI into a token; SoftHSM2 stands in for the HSM. One image encrypted for `jwe` and `pkcs11` recipients of the same key pair runs on key-file and HSM nodes alike; a `jwe`-only image does not run on the HSM node. This needs a cgo build of `ctd-decoder` and `OCICRYPT_CONFIG` naming the module allow-list. SoftHSM2 2.6 unwraps RSA-OAEP only with SHA-1, so the POC encrypts with `OCICRYPT_OAEP_HASHALG=sha1`; the hash is recorded in the image, and a real HSM keeps the SHA-256 default | `containerd` `hsm-tests` |
 | Without a readable `OCICRYPT_CONFIG` file, a PKCS#11 key file in the keys directory breaks all decryption on the node, key files included: `No ocicrypt config file was found`. The `/etc/ocicrypt-pkcs11.conf` named in the ocicrypt source comment is not read | `containerd` `hsm-tests` |
-| A new key period works at an HSM site without the image key ever in plaintext there: the token generates an import key pair, the issuer wraps the next period's key to it (an AES-256 transport key under RSA PKCS#1 v1.5, the key under AES key wrap with padding, RFC 5649), and the token unwraps it. With a `pkcs11:` URI per period the node runs both periods' releases; destroying the old key in the token retires the old release | `containerd` `key-period-tests` |
-| A wrapped RSA 4096 private key cannot be imported with OpenSC `pkcs11-tool` 0.26: its unwrap reads at most 2048 bytes, the wrapped key is 2384, and SoftHSM2 refuses the truncated input with `CKR_GENERAL_ERROR`; RSA 3072, 1808 bytes, unwraps. Fixed in OpenSC [#3696](https://github.com/OpenSC/OpenSC/pull/3696), not in 0.26 or 0.27. The next period's image key is RSA 3072, while `enc.key`, RSA 4096, is imported into the token in plaintext | `containerd` `key-period-tests` |
-| The key can stay in the node's TPM: a software TPM, swtpm, serves as the PKCS#11 token through tpm2-pkcs11 and its access broker. The issuer wraps the image key offline to the public part of the TPM's storage key with `tpm2_duplicate`, without a TPM; the TPM imports it, so the key is never in plaintext on the node. containerd and the dynamically linked CRI-O decrypt with a `pkcs11:` URI | `containerd` `tpm-tests`; `crio` `distro-tests` |
-| The software TPM, libtpms 0.9.2 with swtpm 0.7.1 on Debian and libtpms 0.10.2 on Arch Linux, takes RSA 2048 and 3072, not RSA 4096: `tpm2_testparms rsa4096` fails on both, and on Debian `tpm2_import` of a key duplicated to it fails with `value is out of range`. The TPM nodes hold the next period's RSA 3072 key | `containerd` `tpm-tests`; `tpm2_testparms` also `crio` `distro-tests` |
+| A customer key reaches an HSM site without ever being in plaintext there: the token generates the delivery key pair, the issuer wraps the customer key to it (an AES-256 transport key under RSA PKCS#1 v1.5, the key under AES key wrap with padding, RFC 5649), and the token unwraps it. A replacement key is delivered the same way beside the old one; with a `pkcs11:` URI per key the node runs releases encrypted to either, and destroying the old key in the token retires its release | `containerd` `key-change-tests` |
+| A wrapped RSA 4096 private key cannot be imported with OpenSC `pkcs11-tool` 0.26: its unwrap reads at most 2048 bytes, the wrapped key is 2384, and SoftHSM2 refuses the truncated input with `CKR_GENERAL_ERROR`; RSA 3072, 1808 bytes, unwraps. Fixed in OpenSC [#3696](https://github.com/OpenSC/OpenSC/pull/3696), not in 0.26 or 0.27. The replacement customer key is RSA 3072, while `enc.key`, RSA 4096, is imported into the token in plaintext | `containerd` `key-change-tests` |
+| The key can stay in the node's TPM: a software TPM, swtpm, serves as the PKCS#11 token through tpm2-pkcs11 and its access broker. The issuer wraps the customer key offline to the public part of the TPM's storage key with `tpm2_duplicate`, without a TPM; the TPM imports it, so the key is never in plaintext on the node. containerd and the dynamically linked CRI-O decrypt with a `pkcs11:` URI | `containerd` `tpm-tests`; `crio` `distro-tests` |
+| The software TPM, libtpms 0.9.2 with swtpm 0.7.1 on Debian and libtpms 0.10.2 on Arch Linux, takes RSA 2048 and 3072, not RSA 4096: `tpm2_testparms rsa4096` fails on both, and on Debian `tpm2_import` of a key duplicated to it fails with `value is out of range`. The TPM nodes hold the RSA 3072 replacement customer key | `containerd` `tpm-tests`; `tpm2_testparms` also `crio` `distro-tests` |
 | Post-quantum key wrapping works through the keyprovider's `pq` mode: HPKE (RFC 9180) with the X-Wing hybrid KEM, ML-KEM-768 plus X25519, from the Go 1.26 standard library. The build side encrypts with the public key only; both runtimes decrypt with the provider and the private key in its own directory | `encrypt` `encrypt-pq`; `containerd` `pq-tests`; `crio` |
 | A classical recipient next to a post-quantum one voids the post-quantum protection: every recipient wraps the same layer key, so `enc.key` alone decrypts a `jwe` plus `pq` image, without any provider | `encrypt` `encrypt-pq` |
 | A private key ocicrypt does not know, here an X-Wing key, in the node key directory breaks all decryption on the node: `Unknown decryption key type`; on CRI-O, which reads the key directory on every pull, plaintext images fail too. Post-quantum keys cannot use the standard key file delivery path | `containerd` `pq-tests`, `crio` |
@@ -327,7 +330,7 @@ hand.
 | Finding | Asserted by |
 | -- | -- |
 | A stock node cannot decrypt: containerd has no stream processor for encrypted layers, `failed to get stream processor`; CRI-O without a key or a key service fails with `missing private key`. A node that joins tainted is set up by a privileged DaemonSet, which installs `ctd-decoder` and a migrated version 4 containerd configuration with the local pull path set explicitly, or the CRI-O service drop-in, and lifts the taint; a pod waiting on the taint then starts, without kind's implicit fallback to the local pull path | `site` `node-setup-tests` |
-| The keyprovider runs as a gRPC key service, ocicrypt's `KeyProviderService`, over TLS 1.3 with a required client certificate, as a Deployment behind a Service and as a host network DaemonSet serving its own node. With the Deployment the node holds a client certificate and the keyprovider configuration, no image key or KMS key, and decrypts on both runtimes; the service answers `UnWrapKey`, not `WrapKey`. With the service down a pull fails, while a cached image still starts | `site` `key-service-tests` |
+| The keyprovider runs as a gRPC key service, ocicrypt's `KeyProviderService`, over TLS 1.3 with a required client certificate, as a Deployment behind a Service and as a host network DaemonSet serving its own node. With the Deployment the node holds a client certificate and the keyprovider configuration, no customer key or KMS key, and decrypts on both runtimes; the service answers `UnWrapKey`, not `WrapKey`. With the service down a pull fails, while a cached image still starts | `site` `key-service-tests` |
 | A client certificate from a CA the key service does not trust is never sent: the Go TLS client offers only certificates issued by the CAs the server names, so the server logs `client didn't provide a certificate` and the pull fails. Presented by `openssl s_client`, the service refuses it: `certificate signed by unknown authority` | `site` `key-service-tests` |
 | ocicrypt sends the remote key service every private key file on the node too, as the keyprovider command: the service received both key files, over the network | `site` `key-service-tests` |
 | The key service's KMS key, a Kubernetes Secret, is stored in plaintext in etcd when the API server has no encryption at rest configured, the kubeadm default. With an `EncryptionConfiguration` on the API server, here `secretbox` standing in for a KMS v2 provider, etcd holds it encrypted, `k8s:enc:secretbox:v1:key1`, and the key service works the same | `site` `secret-at-rest` |
@@ -399,7 +402,7 @@ label:
 | `transfer` | decryption key | Transfer Service pull path |
 | `dedup` | no key | Plaintext layers already present |
 | `local` | decryption key | `use_local_image_pull = true` set explicitly, the production node configuration |
-| `hsm` | `pkcs11:` URI, key in a SoftHSM2 token | Decryption through PKCS#11, no key file; wrapped delivery and a key period change |
+| `hsm` | `pkcs11:` URI, key in a SoftHSM2 token | Decryption through PKCS#11, no key file; wrapped delivery and a replaced customer key |
 | `provider` | none; keyprovider command, KMS key and X-Wing private key | Decryption through a keyprovider, no key file |
 | `tpm` | `pkcs11:` URI, key in a software TPM | Decryption through tpm2-pkcs11, no key file; wrapped delivery to the TPM |
 
@@ -436,5 +439,7 @@ packages by version; the pins are in the Makefiles and Dockerfiles.
 | Config digest | The digest of the image config, which encryption does not change |
 | Snapshotter | containerd's storage of unpacked layers |
 | X-Wing, HPKE | A hybrid post-quantum KEM, ML-KEM-768 plus X25519, and the public key encryption scheme built on it |
-| Key period | The lifetime of an image key; a new period means a new key delivered to sites |
+| Key set | The issuer's customer key pairs; every release is encrypted to all of their public keys |
+| Customer key | The private key of one key pair of the set, assigned to one customer and delivered to its sites |
+| Delivery key pair | A key pair the site generates, in its HSM or TPM; the customer key travels wrapped to it |
 | Installed site | A site already running plaintext releases, moved to encrypted ones in place |
