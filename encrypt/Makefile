@@ -16,13 +16,14 @@ PQ_BUILD := $(BUILD)/pq-build
 PQ_WRONG := $(BUILD)/pq-wrong
 PQ_CONF := $(BUILD)/pq
 export REGISTRY REPO REGISTRY_NAME KEYS BUILD ASSERT PROVIDER PQ_CONF PQ_WRONG PQ_KEY \
-	BUILD_REPO RELEASE_REPO SITE_RELEASE CHART_REF CHART_LAYER
+	BUILD_REPO RELEASE_REPO SITE_RELEASE CHART_REF CHART_LAYER SRC_IMAGE SRC_IMAGE_ARM64 KMS_KEY
 
 .PHONY: all check-tools setup test encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 \
 	recipient-cert encrypt-dual encrypt-next encrypt-provider encrypt-pq multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
 	app-plain encrypt-layers layers-plain many-keys many-recipients \
 	chart-artifact chart-image artifacts jwe-recipient scan rewrap layout promote \
-	provider-image pq-image layers-image many-image release-image
+	multi-plain multi-arch config-link \
+	provider-image pq-image layers-image many-image release-image multi-image
 
 all:
 	@echo "targets: test setup encrypt-jwe encrypt-pkcs7 recipient-cert encrypt-pkcs11 encrypt-dual"
@@ -30,8 +31,9 @@ all:
 	@echo "         decrypt-expect-fail transport transport-docker-archive"
 	@echo "         app-plain encrypt-layers layers-plain many-keys many-recipients"
 	@echo "         chart-artifact chart-image artifacts jwe-recipient scan rewrap layout promote"
+	@echo "         multi-plain multi-arch config-link"
 	@echo "images only, for the other directories, no checks:"
-	@echo "         provider-image pq-image layers-image many-image release-image"
+	@echo "         provider-image pq-image layers-image many-image release-image multi-image"
 
 # pkcs11 recipients are compiled out of skopeo builds without cgo.
 check-tools: check-base
@@ -58,7 +60,7 @@ endef
 test: setup encrypt-jwe encrypt-pkcs7 recipient-cert encrypt-pkcs11 encrypt-dual encrypt-next encrypt-provider encrypt-pq \
 	multi-recipient jwe-recipient decrypt \
 	decrypt-expect-fail transport transport-docker-archive encrypt-layers \
-	many-recipients artifacts scan rewrap layout promote
+	many-recipients artifacts scan rewrap layout promote multi-arch config-link
 	@echo "[OK] encrypt: all tests passed"
 
 encrypt-jwe: setup
@@ -173,7 +175,7 @@ layout: encrypt-jwe encrypt-pkcs7 layers-image
 # Promotion: the plaintext build output is copied into the release
 # repository and encrypted on the way, for the KMS key of the keyprovider;
 # then exported as an oci-archive and imported at the site, which keeps the
-# digest. target/ runs the site copy.
+# digest. site/ runs the site copy.
 release-image promote: export OCICRYPT_KEYPROVIDER_CONFIG := $(KEYPROVIDER_CONF)
 release-image: setup provider $(KEYPROVIDER_CONF)
 	@skopeo inspect --tls-verify=false docker://$(BUILD_REPO):plain >/dev/null 2>&1 || \
@@ -188,6 +190,25 @@ release-image: setup provider $(KEYPROVIDER_CONF)
 
 promote: release-image
 	@$(CASES) promote
+
+# A multi-arch image, linux/amd64 and linux/arm64, encrypted for the KMS key
+# of the release: skopeo copies one platform unless told --multi-arch all.
+multi-plain: setup
+	@skopeo inspect --raw --tls-verify=false $(call REF,multi-plain) >/dev/null 2>&1 || $(CASES) multi-plain
+
+multi-image multi-arch: export OCICRYPT_KEYPROVIDER_CONFIG := $(KEYPROVIDER_CONF)
+multi-image: multi-plain provider $(KEYPROVIDER_CONF)
+	@$(ASSERT) $(call REF,multi-enc) provider.poc >/dev/null 2>&1 || \
+		skopeo copy -q --multi-arch all $(TLS) --encryption-key provider:poc:$(KMS_KEY) \
+			$(call REF,multi-plain) $(call REF,multi-enc)
+	@$(ASSERT) $(call REF,multi-enc) provider.poc
+
+multi-arch: multi-image
+	@$(CASES) multi-arch
+
+# The link from a shipped encrypted digest to the tested plaintext image.
+config-link: encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual provider-image layers-image release-image
+	@$(CASES) config-link
 
 # Two-layer product image, app/Dockerfile: the pinned public alpine base plus
 # one product layer. Built and pushed with docker once; the push keeps the

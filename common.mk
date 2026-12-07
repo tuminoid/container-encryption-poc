@@ -23,6 +23,9 @@ REPO := alpine
 
 # alpine:3.22, linux/amd64 manifest, pinned by digest
 SRC_IMAGE := docker.io/library/alpine@sha256:3e9b4b680bfc9fb5269227cffbd6d42be39fbf7c0b908123913864aa4447e764
+# alpine:3.22, linux/arm64 manifest, the second platform of the multi-arch
+# image; a later build of 3.22 than SRC_IMAGE
+SRC_IMAGE_ARM64 := docker.io/library/alpine@sha256:e233f2058b0628266762f745a2c17e623b418e0090f47d223909d1f9a7d4367e
 
 TLS := --src-tls-verify=false --dest-tls-verify=false
 REF = docker://$(REGISTRY)/$(REPO):$(1)
@@ -53,11 +56,11 @@ define encrypt
 	@$(ASSERT) $(call REF,$(1)) $(2)
 endef
 
-# Kyverno release manifest, for target/.
-KYVERNO_VERSION := v1.20.0
-KYVERNO_URL := https://github.com/kyverno/kyverno/releases/download/$(KYVERNO_VERSION)/install.yaml
-KYVERNO_SHA256 := a93cbe980ce77142f6a5b2c0fdee72a2aaa7b1d0434116d2adbed1909dc9483e
-KYVERNO_YAML := $(BUILD)/kyverno-$(KYVERNO_VERSION).yaml
+# Kyverno release manifests, for site/: $(BUILD)/kyverno-<version>.yaml.
+# 1.19 is the last release that also runs ClusterPolicy, so installed sites
+# run it; 1.20 the current one.
+KYVERNO_SHA256_v1.19.2 := 4f785937dc7fe49a0731108b15def1538923c73d9236255bc69d94d498037969
+KYVERNO_SHA256_v1.20.0 := a93cbe980ce77142f6a5b2c0fdee72a2aaa7b1d0434116d2adbed1909dc9483e
 
 .PHONY: check-base registry keys plain kms pq provider
 
@@ -76,10 +79,10 @@ KEYPROVIDER_CONF := $(BUILD)/keyprovider.json
 
 # kind v0.33.0 default node image: Kubernetes v1.37.0, containerd v2.3.4
 NODE_IMAGE := kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
-# kind node image with a software TPM, from k8s/tpm/; built only when
+# kind node image with a software TPM, from containerd/tpm/; built only when
 # missing: bump the revision suffix when tpm/ changes
 TPM_IMAGE := encryption-poc-node-tpm:v1.37.0-r2
-# imgcrypt ctd-decoder built with cgo by k8s/, for containerd nodes
+# imgcrypt ctd-decoder built with cgo by containerd/, for containerd nodes
 CTD_DECODER := $(BUILD)/ctd-decoder
 # The CRI-O worker VM of the kubeadm cluster, for crio/vm.sh; crio/ adds the
 # link to the control plane VM when it starts it.
@@ -145,9 +148,9 @@ plain: registry
 # Release manifest, checksum verified. The POC registry is plain HTTP, so
 # the existing allowInsecureRegistry=false flags are flipped; adding a second
 # flag does not work, the later one wins.
-$(KYVERNO_YAML):
+$(BUILD)/kyverno-%.yaml:
 	@mkdir -p $(BUILD)
-	curl -sSfL -o $@.tmp $(KYVERNO_URL)
-	echo "$(KYVERNO_SHA256)  $@.tmp" | sha256sum -c --quiet
+	curl -sSfL -o $@.tmp https://github.com/kyverno/kyverno/releases/download/$*/install.yaml
+	echo "$(KYVERNO_SHA256_$*)  $@.tmp" | sha256sum -c --quiet
 	sed -e 's/--allowInsecureRegistry=false/--allowInsecureRegistry=true/' $@.tmp > $@
 	rm -f $@.tmp

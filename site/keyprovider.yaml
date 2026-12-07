@@ -78,7 +78,7 @@ spec:
     spec:
       hostNetwork: true
       terminationGracePeriodSeconds: 0
-      # Only on nodes labelled for it: target/cases.sh labels the node under
+      # Only on nodes labelled for it: site/cases.sh labels the node under
       # test for the node-local cases.
       nodeSelector:
         poc.example.com/key-service: local

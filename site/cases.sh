@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
-# Target-level cases on one cluster, run from the host with kubectl. The node
+# Site cases on one cluster, run from the host with kubectl. The node
 # under test is set up by the node-setup DaemonSet only; this script changes
 # the node case through its Secrets and ConfigMap, and reads node state for
 # the assertions. Resetting a node to stock, for the before and after case,
 # is the only change it makes on a node directly.
 #
 # usage: cases.sh case <provider> <client cert> [key file...]
+#        cases.sh policy <namespace>
 #        cases.sh node-setup bare|setup <image>
 #        cases.sh key-service <image>
-#        cases.sh secret-at-rest
+#        cases.sh secret-at-rest plaintext|encrypted
 #        cases.sh encrypted-only <encrypted> <plaintext> <partly encrypted> <setup image>
+#        cases.sh multi-arch <encrypted index> <plaintext index>
+#        cases.sh installed-site bare|setup <plaintext> <encrypted>
+#        cases.sh airgap <encrypted> <plaintext>
 #        cases.sh flow <image>
 #
-# environment: RUNTIME containerd|crio, KUBECONFIG, NODE (node under test),
+# environment: RUNTIME containerd|crio, KYVERNO (its version), KUBECONFIG,
+#   NODE (node under test),
 #   REG (registry as nodes see it), KEYS (keys/), CHAIN (diff ID of the
 #   alpine base layer, containerd), VM_* (the CRI-O worker VM, for vm.sh)
 #
@@ -22,6 +27,7 @@
 set -u
 
 RT="${RUNTIME:?containerd|crio}"
+KYVERNO="${KYVERNO:?Kyverno version}"
 NODE="${NODE:?node under test}"
 REG="${REG:?registry}"
 KEYS="${KEYS:?keys directory}"
@@ -103,14 +109,22 @@ node_case() {
 # layers it has, so the base layer snapshot must be gone too.
 clear_node() {
     local ns ids
-    for ns in default flow; do
+    for ns in default flow upgrade; do
         kubectl -n "${ns}" delete pods --field-selector "spec.nodeName=${NODE}" --now --wait=true >/dev/null 2>&1
     done
+    # A deleted pod's sandbox stops after the API object is gone; remove it
+    # once it has, or it keeps the image in use.
+    for _ in $(seq 1 30); do
+        ids="$(node_sh 'crictl pods -o json' | jq -r '.items[] | select(.state == "SANDBOX_READY") |
+            select(.metadata.namespace | IN("default", "flow", "upgrade")) | .id')"
+        [[ -z "${ids}" ]] && break
+        sleep 1
+    done
     ids="$(node_sh 'crictl pods -o json' | jq -r '.items[] | select(.state == "SANDBOX_NOTREADY") |
-        select(.metadata.namespace == "default" or .metadata.namespace == "flow") | .id')"
+        select(.metadata.namespace | IN("default", "flow", "upgrade")) | .id')"
     [[ -z "${ids}" ]] || node_sh "crictl rmp -f ${ids//$'\n'/ } >/dev/null"
     ids="$(node_sh 'crictl images -o json' | jq -r --arg r "${REG}/" '.images[] |
-        select(any((.repoTags[]?, .repoDigests[]?); startswith($r) and (ltrimstr($r) | test("^(alpine|build|release|site)/")))) | .id')"
+        select(any((.repoTags[]?, .repoDigests[]?); startswith($r) and (ltrimstr($r) | test("^(alpine[:@]|(alpine|build|release|site)/)")))) | .id')"
     [[ -z "${ids}" ]] || node_sh "crictl rmi ${ids//$'\n'/ } >/dev/null"
     if [[ "${RT}" == containerd ]] && node_sh 'ctr -n k8s.io snapshots ls' | grep -q "^${CHAIN} "; then
         bad "${NODE}: snapshot ${CHAIN} still present after clearing"
@@ -334,17 +348,58 @@ key_service() {
     node_case service client
 }
 
-secret_at_rest() {
-    local cp want have
+# etcd_secret: the stored value of the key service's KMS key Secret
+etcd_secret() {
+    local cp
     cp="$(kubectl get node -l node-role.kubernetes.io/control-plane -o jsonpath='{.items[0].metadata.name}')"
-    want="$(od -An -v -tx1 "${KEYS}/kms/image-key.key" | tr -d ' \n')"
-    have="$(kubectl -n kube-system exec "etcd-${cp}" -- etcdctl --endpoints=https://127.0.0.1:2379 \
+    kubectl -n kube-system exec "etcd-${cp}" -- etcdctl --endpoints=https://127.0.0.1:2379 \
         --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt \
-        --key=/etc/kubernetes/pki/etcd/server.key get /registry/secrets/poc-system/keyprovider-kms \
-        --print-value-only | od -An -v -tx1 | tr -d ' \n')"
-    echo "FINDING: the key service's KMS key Secret is stored in etcd unencrypted:"
-    [[ -n "${want}" && "${have}" == *"${want}"* ]] && ok "etcd /registry/secrets/poc-system/keyprovider-kms holds the 32 key bytes" ||
-        bad "KMS key not found in plaintext in etcd"
+        --key=/etc/kubernetes/pki/etcd/server.key get /registry/secrets/poc-system/keyprovider-kms --print-value-only
+}
+
+# secret-at-rest plaintext|encrypted: the KMS key in etcd at the default, or
+# encrypted by the API server's secretbox provider
+secret_at_rest() {
+    local want have
+    want="$(od -An -v -tx1 "${KEYS}/kms/image-key.key" | tr -d ' \n')"
+    have="$(etcd_secret | od -An -v -tx1 | tr -d ' \n')"
+    if [[ "$1" == plaintext ]]; then
+        echo "FINDING: the key service's KMS key Secret is stored in etcd unencrypted:"
+        [[ -n "${want}" && "${have}" == *"${want}"* ]] &&
+            ok "etcd /registry/secrets/poc-system/keyprovider-kms holds the 32 key bytes" ||
+            bad "KMS key not found in plaintext in etcd"
+    elif [[ "$(etcd_secret | head -c 26)" == k8s:enc:secretbox:v1:key1: && -n "${want}" && "${have}" != *"${want}"* ]]; then
+        ok "etcd /registry/secrets/poc-system/keyprovider-kms: encrypted at rest, k8s:enc:secretbox:v1:key1, no key bytes"
+    else
+        bad "KMS key Secret not encrypted at rest"
+    fi
+}
+
+# policy <namespace>: the encryption policy of the namespace, applied with
+# retries, as a finished rollout does not mean the policy webhook answers yet
+policy() {
+    local ns="$1" out i
+    kubectl get ns "${ns}" >/dev/null 2>&1 || kubectl create ns "${ns}" >/dev/null
+    for i in $(seq 1 60); do
+        out="$("$(dirname "$0")/policy.sh" "${ns}" | kubectl apply -f - 2>&1)" && break
+        [[ "${i}" == 60 ]] && { bad "policy encrypted-${ns} not applied: ${out}"; exit 1; }
+        sleep 2
+    done
+    kubectl wait --for=jsonpath='{.status.conditionStatus.ready}'=true "ivpol/encrypted-${ns}" --timeout=120s >/dev/null ||
+        { bad "policy encrypted-${ns} not ready"; exit 1; }
+}
+
+# answering <plaintext image>: wait until the policy webhook of the namespace
+# denies a plaintext pod with the policy's message
+answering() {
+    local out
+    for _ in $(seq 1 90); do
+        out="$(k run answering --image "$1" --dry-run=server --command -- true 2>&1)"
+        grep -q 'not every image layer is encrypted' <<<"${out}" && return 0
+        sleep 2
+    done
+    bad "policy webhook not answering in ${NS}: ${out:0:400}"
+    exit 1
 }
 
 encrypted_only() {
@@ -363,7 +418,7 @@ encrypted_only() {
     INIT="$2" expect flow-plaintext-init "$1" denied 'not every image layer is encrypted'
     # Matched, the image is looked up and the lookup fails, which denies it;
     # an unmatched image would be admitted unchecked.
-    expect flow-other-registry registry.example.com/alpine:plain denied 'encrypted error: .*registry.example.com'
+    expect flow-other-registry registry.example.com/alpine:plain denied 'encrypted-flow error: .*registry.example.com'
     if out="$(k debug flow-encrypted --image "$2" --container plaintext -- true 2>&1)"; then
         bad "flow-plaintext-ephemeral: admitted"
     else
@@ -373,6 +428,136 @@ encrypted_only() {
     echo "FINDING: the node setup image, plaintext by necessity, is denied: an encrypted-only"
     echo "         policy cannot cover the namespace that sets nodes up for decryption:"
     expect flow-setup-image "$4" denied 'not every image layer is encrypted'
+}
+
+multi_arch() {
+    local since log
+    NS=flow
+    node_case service client
+    clear_node
+    since="$(date -u +%FT%TZ)"
+    expect flow-multi-encrypted "$1" running
+    log="$(unwraps deploy/keyprovider "${since}")"
+    [[ -n "${log}" ]] && ok "multi-arch: the node's platform decrypted through the key service: ${log%%$'\n'*}" ||
+        bad "multi-arch: no unwrap by the key service"
+    expect flow-multi-plaintext "$2" denied 'not every image layer is encrypted'
+}
+
+# The release Deployment, app, on the node under test
+release() {
+    jq -n --arg i "$1" --arg n "${NODE}" '{apiVersion: "apps/v1", kind: "Deployment", metadata: {name: "app"},
+        spec: {replicas: 1, selector: {matchLabels: {app: "app"}}, template: {metadata: {labels: {app: "app"}},
+        spec: {nodeSelector: {"kubernetes.io/hostname": $n}, terminationGracePeriodSeconds: 0,
+        containers: [{name: "app", image: $i, command: ["sleep", "3600"]}]}}}}' | k apply -f - >/dev/null
+}
+app_pods() { k get pods -l app=app --field-selector status.phase=Running -o name; }
+app_image() { k get "$1" -o jsonpath='{.spec.containers[0].image}'; }
+container() { k get "$1" -o jsonpath='{.status.containerStatuses[0].containerID} {.status.containerStatuses[0].restartCount}'; }
+runtime_pid() { node_sh "systemctl show -p MainPID --value ${RT}"; }
+# denials: how often the policy denied a pod of app's ReplicaSets
+denials() {
+    k get events --field-selector reason=FailedCreate -o json |
+        jq '[.items[] | select(.message | contains("not every image layer is encrypted")) | .count // 1] | add // 0'
+}
+# denied_after <count>: the policy denied a pod of app since denials was count
+denied_after() {
+    for _ in $(seq 1 30); do
+        (($(denials) > $1)) && return 0
+        sleep 2
+    done
+    return 1
+}
+
+# installed-site <end> <plaintext> <encrypted>: a node in service, untainted
+# and not set up, runs the plaintext release; the node is set up in place,
+# the policy turned on, the release moved to the encrypted image and rolled
+# back. End bare resets the node to stock afterwards.
+installed_site() {
+    local end="$1" plain="$2" enc="$3" pod before pid n out
+    NS=upgrade
+    node_case service client
+    kubectl get ns upgrade >/dev/null 2>&1 || kubectl create ns upgrade >/dev/null
+    kubectl delete ivpol encrypted-upgrade --ignore-not-found >/dev/null
+    k delete deploy app --ignore-not-found --wait=true >/dev/null
+    reset
+    kubectl taint node "${NODE}" "${TAINT}:NoSchedule-" >/dev/null
+    echo "${NODE} in service, not set up, untainted, running the plaintext release:"
+    release "${plain}"
+    k rollout status deploy/app --timeout=180s >/dev/null && pod="$(app_pods)" && [[ -n "${pod}" ]] ||
+        { bad "app: plaintext release not running"; exit 1; }
+    ok "app: plaintext release running on ${NODE}"
+    echo "FINDING: node setup in place restarts the runtime under a running pod, which keeps"
+    echo "         running in the same container:"
+    before="$(container "${pod}")"
+    pid="$(runtime_pid)"
+    kubectl label node "${NODE}" "${TAINT}=enabled" --overwrite >/dev/null
+    for _ in $(seq 1 90); do
+        [[ "$(ks get pods -l app=node-setup --field-selector "spec.nodeName=${NODE}" \
+            -o jsonpath='{.items[0].status.containerStatuses[0].ready}')" == true ]] && break
+        sleep 2
+    done
+    [[ "$(runtime_pid)" != "${pid}" ]] && ok "${NODE}: set up by the DaemonSet, ${RT} restarted" ||
+        bad "${NODE}: ${RT} not restarted by the setup"
+    [[ "$(app_pods)" == "${pod}" && "$(container "${pod}")" == "${before}" ]] &&
+        ok "${pod#pod/}: still running, container ${before%% *}, restarts ${before##* }" ||
+        bad "${pod#pod/}: was ${before}, now $(container "${pod}") ($(app_pods))"
+    echo "FINDING: an encrypted-only policy turned on while the plaintext release runs leaves the"
+    echo "         running pod alone and denies its replacement:"
+    policy upgrade
+    [[ "$(app_pods)" == "${pod}" ]] && ok "${pod#pod/}: running under the policy, not checked again" ||
+        bad "${pod#pod/}: gone after the policy"
+    n="$(denials)"
+    k delete "${pod}" --wait=true >/dev/null
+    denied_after "${n}" && [[ -z "$(app_pods)" ]] && ok "app: the replacement plaintext pod is denied, no pod runs" ||
+        bad "app: replacement not denied: $(app_pods)"
+    echo "The release moves to the encrypted image, admitted, decrypted through the key service:"
+    k set image deploy/app "app=${enc}" >/dev/null
+    k rollout status deploy/app --timeout=180s >/dev/null && pod="$(app_pods)" &&
+        [[ "$(app_image "${pod}")" == "${enc}" ]] && ok "app: encrypted release running on ${NODE}" ||
+        { bad "app: encrypted release not running"; exit 1; }
+    echo "FINDING: under the policy a rollback to the plaintext release is denied, and the encrypted"
+    echo "         pod keeps running. Kyverno 1.20 refuses the Deployment change itself; 1.19, whose"
+    echo "         autogen is off for a policy matching pods/ephemeralcontainers, applies the change"
+    echo "         and denies its pods:"
+    n="$(denials)"
+    if out="$(k rollout undo deploy/app 2>&1)"; then
+        [[ "${KYVERNO}" == v1.19.* ]] && denied_after "${n}" && [[ "$(app_pods)" == "${pod}" ]] &&
+            ok "app: Kyverno ${KYVERNO}: rollback applied, its pod denied, ${pod#pod/} with the encrypted image running" ||
+            bad "app: Kyverno ${KYVERNO}: rollback applied: ${out:0:200}; pods: $(app_pods)"
+    else
+        [[ "${KYVERNO}" != v1.19.* ]] && grep -q 'not every image layer is encrypted' <<<"${out}" &&
+            [[ "$(k get deploy app -o jsonpath='{.spec.template.spec.containers[0].image}')" == "${enc}" &&
+                "$(app_pods)" == "${pod}" ]] &&
+            ok "app: Kyverno ${KYVERNO}: rollback refused at the Deployment, ${pod#pod/} with the encrypted image running" ||
+            bad "app: Kyverno ${KYVERNO}: rollback refused: ${out:0:300}; pods: $(app_pods)"
+    fi
+    k delete deploy app --wait=true >/dev/null
+    if [[ "${end}" == bare ]]; then
+        reset
+        ok "${NODE}: reset to stock"
+    fi
+}
+
+# airgap <encrypted> <plaintext>: with egress cut on every node, Kyverno
+# restarted, admission, the key service and decryption still work
+airgap() {
+    local since log
+    NS=flow
+    node_sh 'curl -sS -m 5 -o /dev/null https://registry-1.docker.io' 2>/dev/null &&
+        { bad "${NODE} still reaches the internet"; exit 1; }
+    ok "${NODE}: no route to the internet"
+    kubectl -n kyverno rollout restart deploy >/dev/null
+    kubectl -n kyverno rollout status deploy --timeout=300s >/dev/null ||
+        { bad "Kyverno not ready without egress"; exit 1; }
+    ok "Kyverno restarted without egress: ready"
+    answering "$2"
+    node_case service client
+    clear_node
+    since="$(date -u +%FT%TZ)"
+    expect airgap-encrypted "$1" running
+    log="$(unwraps deploy/keyprovider "${since}")"
+    [[ -n "${log}" ]] && ok "layer keys unwrapped by the key service: ${log%%$'\n'*}" || bad "no unwrap by the key service"
+    expect airgap-plaintext "$2" denied 'not every image layer is encrypted'
 }
 
 flow() {
@@ -391,10 +576,14 @@ cmd="${1:?section}"
 shift
 case "${cmd}" in
     case) node_case "$@" ;;
+    policy) policy "$@" ;;
     node-setup) node_setup "$@" ;;
     key-service) key_service "$@" ;;
-    secret-at-rest) secret_at_rest ;;
+    secret-at-rest) secret_at_rest "$@" ;;
     encrypted-only) encrypted_only "$@" ;;
+    multi-arch) multi_arch "$@" ;;
+    installed-site) installed_site "$@" ;;
+    airgap) airgap "$@" ;;
     flow) flow "$@" ;;
     *) echo "unknown section ${cmd}" >&2; exit 1 ;;
 esac

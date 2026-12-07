@@ -57,7 +57,7 @@ softhsm() {
 }
 
 # Only the POC registry, for the worker: nothing for decryption, which the
-# node-setup DaemonSet of target/ provides.
+# node-setup DaemonSet of site/ provides.
 registry() {
     sudo systemctl enable --now crio >/dev/null 2>&1
     if install_changed "${FILES}/50-poc-registry.conf" /etc/containers/registries.conf.d/50-poc.conf 0644; then

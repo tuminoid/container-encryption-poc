@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Print a Kyverno ImageValidatingPolicy that admits pods of one namespace
-# only when every layer media type of every image, of containers, init and
-# ephemeral containers, ends in +encrypted, read from the registry with
-# getImageData. The images variable holds only the images matchImageReferences
-# matches, so the glob matches all of them.
+# Print a Kyverno ImageValidatingPolicy, encrypted-<namespace>, that admits
+# pods of one namespace only when every layer media type of every image, of
+# containers, init and ephemeral containers, ends in +encrypted, read from
+# the registry with getImageData. The images variable holds only the images
+# matchImageReferences matches, so the glob matches all of them.
 #
 # usage: policy.sh <namespace> [attestor]
 #   attestor  none leaves the attestor out, which the schema refuses
@@ -25,7 +25,7 @@ cat <<EOT
 apiVersion: policies.kyverno.io/v1beta1
 kind: ImageValidatingPolicy
 metadata:
-  name: encrypted
+  name: encrypted-${NS}
 spec:
   webhookConfiguration:
     timeoutSeconds: 30

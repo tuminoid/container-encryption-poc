@@ -8,13 +8,14 @@
 #
 # environment, exported by the Makefile: REGISTRY, REPO, REGISTRY_NAME,
 #   KEYS, BUILD, ASSERT, PROVIDER, PQ_CONF, PQ_WRONG, PQ_KEY, BUILD_REPO,
-#   RELEASE_REPO, SITE_RELEASE, CHART_REF, CHART_LAYER
+#   RELEASE_REPO, SITE_RELEASE, CHART_REF, CHART_LAYER, SRC_IMAGE,
+#   SRC_IMAGE_ARM64, KMS_KEY
 
 set -euo pipefail
 
 : "${REGISTRY:?}" "${REPO:?}" "${REGISTRY_NAME:?}" "${KEYS:?}" "${BUILD:?}" "${ASSERT:?}" \
     "${PROVIDER:?}" "${PQ_CONF:?}" "${PQ_WRONG:?}" "${PQ_KEY:?}" "${BUILD_REPO:?}" "${RELEASE_REPO:?}" \
-    "${SITE_RELEASE:?}" "${CHART_REF:?}" "${CHART_LAYER:?}"
+    "${SITE_RELEASE:?}" "${CHART_REF:?}" "${CHART_LAYER:?}" "${SRC_IMAGE:?}" "${SRC_IMAGE_ARM64:?}" "${KMS_KEY:?}"
 TLS=(--src-tls-verify=false --dest-tls-verify=false)
 ERR=
 
@@ -370,6 +371,89 @@ chart_image() {
         fail "decrypted chart does not render"
     ok "chart-enc decrypted with skopeo and extracted; helm template renders it"
     rm -rf "${dir}"
+}
+
+# multi-plain: the plaintext multi-arch image, an index of the pinned
+# linux/amd64 and linux/arm64 alpine manifests. skopeo writes no index of its
+# own making, so the index is assembled in an OCI layout and copied with all
+# platforms.
+multi_plain() {
+    local dir="${BUILD}/multi-layout" idx d
+    rm -rf "${dir}"
+    mkdir -p "${dir}"
+    skopeo copy -q "docker://${SRC_IMAGE}" "oci:${dir}:amd64"
+    skopeo copy -q "docker://${SRC_IMAGE_ARM64}" "oci:${dir}:arm64"
+    idx="$(jq -c '{schemaVersion: 2, mediaType: "application/vnd.oci.image.index.v1+json",
+        manifests: [.manifests[] | {mediaType, digest, size,
+        platform: {architecture: .annotations["org.opencontainers.image.ref.name"], os: "linux"}}]}' \
+        "${dir}/index.json")"
+    d="$(printf '%s' "${idx}" | sha256sum | cut -d' ' -f1)"
+    printf '%s' "${idx}" >"${dir}/blobs/sha256/${d}"
+    jq --arg d "sha256:${d}" --argjson s "${#idx}" '.manifests += [{mediaType: "application/vnd.oci.image.index.v1+json",
+        digest: $d, size: $s, annotations: {"org.opencontainers.image.ref.name": "multi"}}]' \
+        "${dir}/index.json" >"${dir}/index.new"
+    mv "${dir}/index.new" "${dir}/index.json"
+    copy --multi-arch all "oci:${dir}:multi" "$(ref multi-plain)"
+    rm -rf "${dir}"
+    echo "OK: multi-arch image at ${REGISTRY}/${REPO}:multi-plain, linux/amd64 and linux/arm64"
+}
+
+# platforms <ref>: "<architecture> <manifest digest>" per platform of an index
+platforms() { manifest "$1" | jq -r '.manifests[] | "\(.platform.architecture) \(.digest)"' | sort; }
+# config <ref>: the config digest of an image manifest
+config() { manifest "$1" | jq -r .config.digest; }
+
+# multi-enc: multi-plain encrypted with --multi-arch all
+multi_arch() {
+    local repo="docker://${REGISTRY}/${REPO}" arch d p dec="docker://${REGISTRY}/dec/${REPO}:multi"
+    [[ "$(manifest "$(ref multi-enc)" | jq -r .mediaType)" == application/vnd.oci.image.index.v1+json &&
+        "$(platforms "$(ref multi-enc)" | cut -d' ' -f1 | paste -sd,)" == amd64,arm64 ]] ||
+        fail "multi-enc is not an index of amd64 and arm64"
+    ok "multi-enc: the index stays plaintext and lists linux/amd64 and linux/arm64"
+    while read -r arch d; do
+        p="$(platforms "$(ref multi-plain)" | awk -v a="${arch}" '$1 == a {print $2}')"
+        [[ "${d}" != "${p}" && "$(config "${repo}@${d}")" == "$(config "${repo}@${p}")" ]] ||
+            fail "${arch}: manifest ${d}, plaintext ${p}"
+    done < <(platforms "$(ref multi-enc)")
+    ok "multi-enc: each platform image has a new manifest digest and the config of its plaintext platform"
+    copy --multi-arch all --decryption-key provider:poc "$(ref multi-enc)" "${dec}"
+    while read -r arch d; do
+        p="$(platforms "$(ref multi-plain)" | awk -v a="${arch}" '$1 == a {print $2}')"
+        [[ "$(blobs "docker://${REGISTRY}/dec/${REPO}@${d}")" == "$(blobs "${repo}@${p}")" ]] ||
+            fail "${arch} decrypts to other blobs"
+    done < <(platforms "${dec}")
+    ok "multi-enc decrypts, every platform, to the exact plaintext layer blobs"
+    echo "FINDING: without --multi-arch all, skopeo encrypts the host platform alone and writes it"
+    echo "         as a single image, without a warning; the other platforms are dropped:"
+    stored "$(ref multi-enc-system)" ||
+        copy --encryption-key provider:poc:"${KMS_KEY}" "$(ref multi-plain)" "$(ref multi-enc-system)"
+    [[ "$(manifest "$(ref multi-enc-system)" | jq -r '.mediaType, (.manifests | length)' | paste -sd' ')" == \
+        "application/vnd.oci.image.manifest.v1+json 0" ]] || fail "multi-enc-system is not a single image"
+    "${ASSERT}" "$(ref multi-enc-system)" provider.poc >/dev/null
+    ok "multi-enc-system: one encrypted linux/amd64 image, no index, arm64 gone"
+}
+
+# An encrypted image and the plaintext image it came from: encryption
+# rewrites layers and manifest but copies the config, which names the
+# plaintext diff IDs, unchanged.
+CONFIG_PAIRS=(enc-jwe:plain enc-pkcs7:plain enc-pkcs11:plain enc-dual:plain enc-provider:plain
+    app-enc-all:app-plain app-enc-top:app-plain)
+config_link() {
+    local pair e p
+    echo "FINDING: encryption keeps the image config: the encrypted image's config digest is that of"
+    echo "         the plaintext image it came from, readable without a key:"
+    for pair in "${CONFIG_PAIRS[@]}"; do
+        e="$(ref "${pair%%:*}")"
+        p="$(ref "${pair##*:}")"
+        [[ "$(digest "${e}")" != "$(digest "${p}")" && "$(config "${e}")" == "$(config "${p}")" ]] ||
+            fail "${pair}: configs $(config "${e}") and $(config "${p}")"
+    done
+    e="docker://${RELEASE_REPO}:flow"
+    p="docker://${BUILD_REPO}:plain"
+    [[ "$(digest "${e}")" != "$(digest "${p}")" && "$(config "${e}")" == "$(config "${p}")" ]] ||
+        fail "release: configs $(config "${e}") and $(config "${p}")"
+    ok "${#CONFIG_PAIRS[@]} encrypted images and the release encrypted on promotion: new manifest" \
+        "digests, each with the config digest of its plaintext image"
 }
 
 check="${1:?check}"

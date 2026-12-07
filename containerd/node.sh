@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Node setup, and the k8s/ cases that change a node's state and restore it,
+# Node setup, and the containerd/ cases that change a node's state and restore it,
 # on the kind workers, each selected by its poc-key label. The plain cases
 # are expect-pod.sh lines in the Makefile.
 #

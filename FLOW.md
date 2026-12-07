@@ -57,24 +57,28 @@ sequenceDiagram
 | Issue image keys | `scripts/genkeys.sh`: key files stand in for the issuer |
 | Encrypt with the public key or a KMS key, assert | `encrypt` `encrypt-*`, `scripts/assert-encrypted.sh` |
 | Encrypt on promotion into the release repository | `encrypt` `promote` |
+| Encrypt a multi-arch release, every platform | `encrypt` `multi-arch`; at the site `site` `multi-arch-tests` |
+| Record which tested plaintext image an encrypted digest came from | Its config digest, unchanged by encryption: `encrypt` `config-link` |
 | Transport, connected or as an archive | `encrypt` `transport`, `layout`, `promote` |
-| Deliver the image key wrapped into the site HSM or TPM | `k8s/hsm-deliver.sh`, `k8s/tpm-deliver.sh`, `k8s` `key-period-tests`, `tpm-tests` |
-| Write the key file or URI to nodes | Bind mounts on kind; copied over SSH into the CRI-O VMs; the node-setup DaemonSet in `target` `node-setup-tests` |
-| Unwrap through a key service | `target` `key-service-tests` |
-| Admit encrypted images only | `target` `encrypted-only-tests` |
-| Decrypt at pull | `k8s` `decrypt-tests`, `hsm-tests`, `tpm-tests`, `crio` |
-| Per-pull KMS instead of node keys | `k8s` `provider-tests`, the keyprovider's `kms` mode; as a service, `target` `key-service-tests` |
-| The whole flow in order | `target` `flow` |
+| Deliver the image key wrapped into the site HSM or TPM | `containerd/hsm-deliver.sh`, `containerd/tpm-deliver.sh`, `containerd` `key-period-tests`, `tpm-tests` |
+| Write the key file or URI to nodes | Bind mounts on kind; copied over SSH into the CRI-O VMs; the node-setup DaemonSet in `site` `node-setup-tests` |
+| Unwrap through a key service | `site` `key-service-tests` |
+| Admit encrypted images only | `site` `encrypted-only-tests`, on Kyverno 1.19.2 and 1.20.0 |
+| Decrypt at pull | `containerd` `decrypt-tests`, `hsm-tests`, `tpm-tests`, `crio` |
+| Per-pull KMS instead of node keys | `containerd` `provider-tests`, the keyprovider's `kms` mode; as a service, `site` `key-service-tests` |
+| The whole flow in order | `site` `flow` |
+| The same with no egress from the site | `site` `airgap-tests` |
 
 ## Lifecycle
 
 | Event | Action | Simulated by |
 | -- | -- | -- |
 | New release, same key period | Encrypt to the current public key, ship; no key action | `encrypt` |
-| New key period | Deliver the new image key; nodes hold both keys until the old period's images retire | `k8s` `key-period-tests` |
-| Old period retired | Destroy the old key in the HSM or remove its file, then remove its images from nodes | `k8s` `key-period-tests`, `cached-image` |
-| Node joins or is replaced | Joins tainted; the node-setup DaemonSet sets it up and lifts the taint; an HSM or TPM node needs its own delivery | `target` `node-setup-tests` |
-| Key service unavailable | New pulls fail; cached images keep running | `target` `key-service-tests` |
+| New key period | Deliver the new image key; nodes hold both keys until the old period's images retire | `containerd` `key-period-tests` |
+| Old period retired | Destroy the old key in the HSM or remove its file, then remove its images from nodes | `containerd` `key-period-tests`, `cached-image` |
+| Site moves from plaintext to encrypted releases | Set nodes up in place, move the release to the encrypted image, then turn the encrypted-only policy on; a rollback to plaintext is then denied | `site` `installed-site-tests` |
+| Node joins or is replaced | Joins tainted; the node-setup DaemonSet sets it up and lifts the taint; an HSM or TPM node needs its own delivery | `site` `node-setup-tests` |
+| Key service unavailable | New pulls fail; cached images keep running | `site` `key-service-tests` |
 | Recipient change | Decrypt and re-encrypt: new layer blobs, new digest | `encrypt` `rewrap` |
 | Image key leaked | Every image of its key period readable; start a new key period | Not simulated |
 
@@ -88,6 +92,7 @@ sequenceDiagram
 1. A real HSM or TPM: SoftHSM2 and swtpm stand in, with their limits
    recorded as findings.
 1. A KMS behind the key service: it reads its key from a Kubernetes Secret,
-   whose protection at rest is a finding.
+   encrypted at rest on the kind site by `secretbox`, a key file on the
+   control plane, where production uses a KMS v2 provider.
 1. Disconnected delivery of the key; images travel as an OCI layout.
 1. Signing and signature verification.

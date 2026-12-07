@@ -198,21 +198,21 @@ local-node: cluster
 # keys and registry images stay.
 hsm-node: cluster
 	@[ "$$(docker inspect -f '{{.Config.Image}}' $(HSM_NODE))" = $(HSM_IMAGE) ] || { \
-		echo "[FAIL] $(HSM_NODE) does not run $(HSM_IMAGE); recreate the cluster: make -C k8s clean test"; \
+		echo "[FAIL] $(HSM_NODE) does not run $(HSM_IMAGE); recreate the cluster: make -C containerd clean test"; \
 		exit 1; }
 	@$(NODE) hsm-token
 
 # The token holds the next period's image key, RSA 3072, delivered wrapped.
 tpm-node: cluster
 	@[ -n "$(TPM_NODE)" ] && [ "$$(docker inspect -f '{{.Config.Image}}' $(TPM_NODE))" = $(TPM_IMAGE) ] || { \
-		echo "[FAIL] no worker runs $(TPM_IMAGE); recreate the cluster: make -C k8s clean test"; exit 1; }
+		echo "[FAIL] no worker runs $(TPM_IMAGE); recreate the cluster: make -C containerd clean test"; exit 1; }
 	@./tpm-deliver.sh "docker exec -i $(TPM_NODE) sh" $(TPM_IMAGE) $(HSM_PIN) $(KEYS)/next.key next
 
 setup: images cluster transfer-node local-node hsm-node tpm-node
 
 test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests key-period-tests provider-tests pq-tests \
 	tpm-tests
-	@echo "[OK] k8s: all tests passed"
+	@echo "[OK] containerd: all tests passed"
 
 # Every positive case runs on a cleared node: containerd skips decryption for
 # layers it already has, which would make the case pass without decrypting.

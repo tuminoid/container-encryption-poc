@@ -1,5 +1,5 @@
-# Target level: the same proofs on containerd and CRI-O, without the
-# shortcuts of k8s/ and crio/. Nothing decryption-related reaches a node by
+# A site: the same proofs on containerd and CRI-O, without the shortcuts of
+# containerd/ and crio/. Nothing decryption-related reaches a node by
 # a bind mount or by hand: the node-setup DaemonSet sets nodes up, the key
 # stays in a key service the runtime calls over TLS with a client
 # certificate, and admission requires every image layer to be encrypted.
@@ -8,20 +8,34 @@
 #               image. Both workers join tainted; worker is set up by the
 #               DaemonSet, worker2 stays at stock between the before and
 #               after cases. The only node-level configuration is registry
-#               access: certs.d for the plain HTTP POC registry.
+#               access: certs.d for the plain HTTP POC registry. Kyverno
+#               1.19.2, as an installed site runs, and Secrets encrypted at
+#               rest by the API server.
 #   crio        the kubeadm cluster of crio/ with a second VM joined as a
 #               worker after the DaemonSet exists; the control plane keeps
-#               its crio/ setup and runs no target cases.
+#               its crio/ setup and runs no site cases. Kyverno 1.20.0,
+#               Secrets at the kubeadm default, unencrypted.
 #
 # Each case target runs on both runtimes; append -containerd or -crio for
 # one. flow runs the whole flow in order.
 
 include ../common.mk
 
-CLUSTER := encryption-poc-target
-T := $(BUILD)/target
+CLUSTER := encryption-poc-site
+T := $(BUILD)/site
 RUNTIMES := containerd crio
 TAINT := poc.example.com/node-setup
+KYVERNO_containerd := v1.19.2
+KYVERNO_crio := v1.20.0
+kyverno_yaml = $(BUILD)/kyverno-$(KYVERNO_$(1)).yaml
+# Secrets in etcd: encrypted by the API server, or the default, plaintext
+AT_REST_containerd := encrypted
+AT_REST_crio := plaintext
+# secretbox stands in for the KMS v2 provider a production cluster uses; its
+# key is a file on the control plane.
+ETCD_KEYS := $(KEYS)/etcd
+# The CRI-O control plane VM, for commands over SSH
+CRIO_CP_VM := VM_DIR=$(BUILD)/crio VM_NAME=crio-poc VM_PORT=2210 VM_IMAGE=noble.img VM_MEM=8192
 
 KCFG_containerd := $(T)/kubeconfig
 KCFG_crio := $(BUILD)/crio/kubeconfig
@@ -49,14 +63,15 @@ ref = $(if $(filter crio,$(1)),$(REG_crio)/$(2):$(3),$(REG_containerd)/$(2)@$(ca
 RELEASE = $(call ref,$(1),site/release,flow)
 CHAIN = $(shell skopeo inspect --config --tls-verify=false $(call REF,plain) | jq -r '.rootfs.diff_ids[0]')
 # $(call cases,runtime,node): cases.sh on that runtime's cluster and node
-cases = RUNTIME=$(1) KUBECONFIG=$(KCFG_$(1)) REG=$(REG_$(1)) KEYS=$(KEYS) CHAIN=$(CHAIN) NODE=$(2) \
+cases = RUNTIME=$(1) KYVERNO=$(KYVERNO_$(1)) KUBECONFIG=$(KCFG_$(1)) REG=$(REG_$(1)) KEYS=$(KEYS) CHAIN=$(CHAIN) NODE=$(2) \
 	$(CRIO_WORKER_VM) ./cases.sh
 
 .PHONY: all check-tools images kind-cluster cluster tools node-setup-tests key-service-tests \
-	secret-at-rest encrypted-only-tests flow test clean
+	secret-at-rest encrypted-only-tests multi-arch-tests installed-site-tests airgap-tests flow test clean
 
 all:
 	@echo "targets: test flow node-setup-tests key-service-tests secret-at-rest encrypted-only-tests"
+	@echo "         multi-arch-tests installed-site-tests airgap-tests"
 	@echo "         clean; append -containerd or -crio for one runtime"
 
 check-tools: check-base
@@ -64,7 +79,7 @@ check-tools: check-base
 	$(call require,kubectl,https://kubernetes.io/docs/tasks/tools/)
 
 images:
-	$(MAKE) -C ../encrypt release-image layers-image
+	$(MAKE) -C ../encrypt release-image layers-image multi-image
 
 # $(call kind-worker,node setup label): a worker that joins with the setup
 # taint; the label selects whether the node-setup DaemonSet runs on it
@@ -94,6 +109,15 @@ nodes:
   image: $(NODE_IMAGE)
   extraMounts:
   - {hostPath: $(T)/certs.d, containerPath: /etc/containerd/certs.d, readOnly: true}
+  - {hostPath: $(ETCD_KEYS), containerPath: /etc/kubernetes/encryption, readOnly: true}
+  kubeadmConfigPatches:
+  - |
+    kind: ClusterConfiguration
+    apiServer:
+      extraArgs:
+      - {name: encryption-provider-config, value: /etc/kubernetes/encryption/encryption.yaml}
+      extraVolumes:
+      - {name: encryption, hostPath: /etc/kubernetes/encryption, mountPath: /etc/kubernetes/encryption, readOnly: true, pathType: Directory}
 $(call kind-worker,enabled)
 $(call kind-worker,disabled)
 endef
@@ -105,11 +129,24 @@ $(T)/certs.d:
 $(T)/kind.yaml: Makefile | $(T)/certs.d
 	$(file >$@,$(KIND_CONFIG))
 
+# The API server's encryption configuration: one secretbox key, generated once.
+$(ETCD_KEYS)/encryption.yaml:
+	@mkdir -p -m 700 $(ETCD_KEYS)
+	@(umask 077; printf '%s\n' 'apiVersion: apiserver.config.k8s.io/v1' 'kind: EncryptionConfiguration' \
+		'resources:' '- resources: [secrets]' '  providers:' '  - secretbox:' '      keys:' \
+		'      - name: key1' "        secret: $$(openssl rand -base64 32)" '  - identity: {}' > $@)
+	@echo "OK: etcd encryption key in $@"
+
 # The registry entry is written after the registry joined the kind network:
-# containerd reads certs.d on every pull.
-kind-cluster: check-tools registry $(T)/kind.yaml
-	@kind get clusters 2>/dev/null | grep -qx $(CLUSTER) || \
-		kind create cluster --name $(CLUSTER) --kubeconfig $(KCFG_containerd) --config $(T)/kind.yaml
+# containerd reads certs.d on every pull. A cluster created from another
+# configuration is created again.
+kind-cluster: check-tools registry $(T)/kind.yaml $(ETCD_KEYS)/encryption.yaml
+	@if kind get clusters 2>/dev/null | grep -qx $(CLUSTER) && ! cmp -s $(T)/kind.yaml $(T)/kind.created.yaml; then \
+		echo "cluster $(CLUSTER) has another configuration: created again"; \
+		kind delete cluster --name $(CLUSTER) --kubeconfig $(KCFG_containerd); fi
+	@kind get clusters 2>/dev/null | grep -qx $(CLUSTER) || { \
+		kind create cluster --name $(CLUSTER) --kubeconfig $(KCFG_containerd) --config $(T)/kind.yaml && \
+		cp $(T)/kind.yaml $(T)/kind.created.yaml; }
 	@[ "$$(docker inspect -f '{{json .NetworkSettings.Networks.kind}}' $(REGISTRY_NAME))" != null ] || \
 		docker network connect kind $(REGISTRY_NAME)
 
@@ -131,7 +168,7 @@ $(T)/tools.digest: tools/Dockerfile node-setup.sh $(CTD_DECODER) $(PROVIDER)
 	@echo "OK: tools image $(REGISTRY)/poc/tools@$$(cat $@)"
 
 tools: check-tools registry $(PROVIDER)
-	$(MAKE) -C ../k8s ctd-decoder
+	$(MAKE) -C ../containerd ctd-decoder
 	@[ -n "$(TOOLS_DIGEST)" ] && skopeo inspect --raw --tls-verify=false \
 		docker://$(REGISTRY)/poc/tools@$(TOOLS_DIGEST) >/dev/null 2>&1 || rm -f $(T)/tools.digest
 	@$(MAKE) -s --no-print-directory $(T)/tools.digest
@@ -158,33 +195,27 @@ define ready
 	@echo "OK: $(1): nodes set up by the node-setup DaemonSet, key service running"
 endef
 
-# $(call kyverno,runtime): the pinned release, reconciled on every run
+# $(call kyverno,runtime): the runtime's pinned release, reconciled on every run
 define kyverno
-	@$(KUBECTL_$(1)) apply --server-side --force-conflicts -f $(KYVERNO_YAML) >/dev/null
+	@$(KUBECTL_$(1)) apply --server-side --force-conflicts -f $(call kyverno_yaml,$(1)) >/dev/null
 	@$(KUBECTL_$(1)) -n kyverno rollout status deploy --timeout=300s >/dev/null
 endef
 
-setup-containerd: cluster tools images kms $(KYVERNO_YAML)
+setup-containerd: cluster tools images kms $(call kyverno_yaml,containerd)
 	$(call deploy,containerd)
 	$(call ready,containerd)
 	$(call kyverno,containerd)
 
-setup-crio: tools images kms $(KYVERNO_YAML)
+setup-crio: tools images kms $(call kyverno_yaml,crio)
 	$(MAKE) -C ../crio kubernetes
 	$(call deploy,crio)
 	$(MAKE) -C ../crio worker
 	$(call ready,crio)
 	$(call kyverno,crio)
 
-# The encryption policy for the namespace flow. Applied with retries, as a
-# finished rollout does not mean the policy webhook answers yet.
+# The encryption policy for the namespace flow
 policy-%: setup-%
-	@$(KUBECTL_$*) get ns flow >/dev/null 2>&1 || $(KUBECTL_$*) create ns flow >/dev/null
-	@./policy.sh flow > $(T)/policy-$*.yaml
-	@for i in $$(seq 1 60); do out=$$($(KUBECTL_$*) apply -f $(T)/policy-$*.yaml 2>&1) && break; \
-		[ $$i = 60 ] && { echo "[FAIL] policy not applied: $$out"; exit 1; }; sleep 2; done
-	@$(KUBECTL_$*) wait --for=jsonpath='{.status.conditionStatus.ready}'=true ivpol/encrypted --timeout=120s >/dev/null || \
-		{ echo "[FAIL] policy encrypted not ready"; exit 1; }
+	@$(call cases,$*,$(NODE_$*)) policy flow
 
 node-setup-tests-%: setup-%
 	@echo "== $*: node setup by the DaemonSet, before and after"
@@ -195,7 +226,7 @@ key-service-tests-%: setup-%
 	@$(call cases,$*,$(NODE_$*)) key-service $(call RELEASE,$*)
 
 secret-at-rest-%: setup-%
-	@$(call cases,$*,$(NODE_$*)) secret-at-rest
+	@$(call cases,$*,$(NODE_$*)) secret-at-rest $(AT_REST_$*)
 
 encrypted-only-tests-%: policy-%
 	@echo "== $*: admitting encrypted images only"
@@ -207,6 +238,44 @@ encrypted-only-tests-%: policy-%
 	echo "[OK] encryption policy without an attestor refused: spec.attestors: Required value"
 	@$(call cases,$*,$(NODE_$*)) encrypted-only $(call RELEASE,$*) $(call ref,$*,build/alpine,plain) \
 		$(call ref,$*,alpine,app-enc-top) $(call TOOLS,$*)
+
+multi-arch-tests-%: policy-%
+	@echo "== $*: a multi-arch image, every platform encrypted"
+	@$(call cases,$*,$(NODE_$*)) multi-arch $(call ref,$*,alpine,multi-enc) $(call ref,$*,alpine,multi-plain)
+
+# A site in service: a node running a plaintext release is set up in place,
+# the release moves to the encrypted image, admission tightens, and a
+# rollback to the plaintext release meets it.
+installed-site-tests-%: setup-%
+	@echo "== $*: encrypting an installed site"
+	@$(call cases,$*,$(FRESH_$*)) installed-site $(END_$*) $(call ref,$*,build/alpine,plain) $(call RELEASE,$*)
+
+# $(call airgap,runtime,on|off): every node of the runtime's cluster cut off
+# from the internet, or restored
+airgap = $(if $(filter crio,$(1)), \
+	$(CRIO_CP_VM) ../crio/vm.sh ssh 'sudo sh -s $(2)' < airgap.sh && \
+	$(CRIO_WORKER_VM) ../crio/vm.sh ssh 'sudo sh -s $(2)' < airgap.sh, \
+	f=0; for n in $$(kind get nodes --name $(CLUSTER)); do docker exec -i $$n sh -s $(2) < airgap.sh || f=1; done; \
+	[ $$f = 0 ])
+
+# Kyverno's own images, which a site serves from its registry, pulled onto
+# every node while egress is still there: Kyverno restarted may land on any.
+kyverno_images = $(shell sed -n 's/^ *image: "\(.*\)"$$/\1/p' $(call kyverno_yaml,$(1)))
+prepull = $(if $(filter crio,$(1)), \
+	for vm in '$(CRIO_CP_VM)' '$(CRIO_WORKER_VM)'; do \
+		env $$vm ../crio/vm.sh ssh 'for i in $(2); do sudo crictl pull $$i >/dev/null || exit 1; done' || exit 1; done, \
+	for n in $$(kind get nodes --name $(CLUSTER)); do \
+		for i in $(2); do docker exec $$n crictl pull $$i >/dev/null || exit 1; done; done)
+
+# Admission, the key service and decryption with no egress, Kyverno
+# restarted so it holds nothing fetched before. Egress is restored at the
+# end, whatever the result.
+airgap-tests-%: policy-%
+	@echo "== $*: air-gapped: no egress from any node"
+	@$(call prepull,$*,$(call kyverno_images,$*))
+	@rc=0; { $(call airgap,$*,on); } && \
+		$(call cases,$*,$(NODE_$*)) airgap $(call RELEASE,$*) $(call ref,$*,build/alpine,plain) || rc=1; \
+	$(call airgap,$*,off); exit $$rc
 
 # The whole flow in order. Each step is idempotent, so a step done before
 # only checks its state.
@@ -222,10 +291,14 @@ node-setup-tests: $(addprefix node-setup-tests-,$(RUNTIMES))
 key-service-tests: $(addprefix key-service-tests-,$(RUNTIMES))
 secret-at-rest: $(addprefix secret-at-rest-,$(RUNTIMES))
 encrypted-only-tests: $(addprefix encrypted-only-tests-,$(RUNTIMES))
+multi-arch-tests: $(addprefix multi-arch-tests-,$(RUNTIMES))
+installed-site-tests: $(addprefix installed-site-tests-,$(RUNTIMES))
+airgap-tests: $(addprefix airgap-tests-,$(RUNTIMES))
 flow: $(addprefix flow-,$(RUNTIMES))
 
-test: node-setup-tests key-service-tests secret-at-rest encrypted-only-tests flow
-	@echo "[OK] target: all tests passed"
+test: node-setup-tests key-service-tests secret-at-rest encrypted-only-tests multi-arch-tests \
+	installed-site-tests airgap-tests flow
+	@echo "[OK] site: all tests passed"
 
 clean:
 	-kind delete cluster --name $(CLUSTER) --kubeconfig $(KCFG_containerd)

@@ -2,7 +2,7 @@
 # TPM, swtpm, as the PKCS#11 token through tpm2-pkcs11, with its access
 # broker tpm2-abrmd on the system D-Bus; tpm2-pkcs11 finds the broker and
 # its store in /etc/tpm2_pkcs11 by default. tpm2-tools import the wrapped
-# key. Built locally by make, with k8s/ as the context.
+# key. Built locally by make, with containerd/ as the context.
 ARG NODE_IMAGE
 FROM ${NODE_IMAGE}
 RUN apt-get update -qq && \

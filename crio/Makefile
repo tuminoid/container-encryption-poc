@@ -3,7 +3,7 @@
 # drive CRI-O through the CRI with crictl, the PullImage path the kubelet
 # uses. A second, smaller VM runs the Arch Linux CRI-O package: the same
 # CRI-O version, dynamically linked, for the PKCS#11 cases the static release
-# binary fails. For target/, the first VM also runs a kubeadm cluster on the
+# binary fails. For site/, the first VM also runs a kubeadm cluster on the
 # same CRI-O, which a worker VM joins.
 #
 # The VM and everything it needs live in build/crio. Nothing is installed on
@@ -13,7 +13,7 @@
 
 include ../common.mk
 
-# Control plane VM. A second NIC links it to the worker VM of target/, and
+# Control plane VM. A second NIC links it to the worker VM of site/, and
 # the API server is forwarded for kubectl on the host. The link carries the
 # node addresses and the routes to the other node's pod subnet.
 VM_DIR := $(BUILD)/crio
@@ -165,7 +165,7 @@ worker-vm: check-tools $(VM_DIR)/noble.img
 	@$(WORKER) start
 
 # The worker gets CRI-O, access to the POC registry and Kubernetes; nothing
-# for decryption, which the node-setup DaemonSet of target/ provides.
+# for decryption, which the node-setup DaemonSet of site/ provides.
 worker-provision: worker-vm $(CRIO_TAR)
 	$(call vm-files,$(WORKER))
 	$(call crio-install,$(WORKER))
@@ -200,7 +200,7 @@ arch-vm: check-tools $(ARCH_DIR)/arch.qcow2
 # the kind tpm node.
 arch-provision: arch-vm $(PROVIDER)
 	$(call vm-files,$(ARCH_VM))
-	@for f in swtpm.service tpm2-abrmd.service; do $(ARCH_VM) scp ../k8s/tpm/$$f /tmp/poc-files/$$f; done
+	@for f in swtpm.service tpm2-abrmd.service; do $(ARCH_VM) scp ../containerd/tpm/$$f /tmp/poc-files/$$f; done
 	@$(call setup,$(ARCH_VM),arch-packages $(ARCH_SNAPSHOT) $(ARCH_PKGS))
 	@$(call setup,$(ARCH_VM),tpm-units)
 	$(call crio-config,$(ARCH_VM))
@@ -210,8 +210,8 @@ arch-provision: arch-vm $(PROVIDER)
 # tpm node; the issuer side runs in the tpm node image.
 distro-tests: arch-provision images keys provider
 	$(MAKE) -C ../encrypt encrypt-next
-	$(MAKE) -C ../k8s tpm-image
-	@../k8s/tpm-deliver.sh "env $(ARCH_VM) ssh sudo sh" $(TPM_IMAGE) 1234 $(KEYS)/next.key next
+	$(MAKE) -C ../containerd tpm-image
+	@../containerd/tpm-deliver.sh "env $(ARCH_VM) ssh sudo sh" $(TPM_IMAGE) 1234 $(KEYS)/next.key next
 	$(call vm-keys,$(ARCH_VM))
 	@$(ARCH_VM) scp cases.sh /tmp/cases.sh
 	@$(ARCH_VM) ssh 'bash /tmp/cases.sh $(VM_REGISTRY)/$(REPO) - - distro'
