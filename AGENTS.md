@@ -32,11 +32,11 @@ container-signing-poc and the combined POC, not here.
 
 | Path | Content |
 | -- | -- |
-| `keys/` | Generated key material, `keys/kms/` the keyprovider's KMS keys, `keys/pq/` its X-Wing key pair, `keys/many/` 99 extra recipient keys, `keys/kp-tls/` the key service TLS CA and certificates, `keys/signing-ca/` the state that backdates `signing.crt`, `keys/etcd/` the site API server's Secret encryption key, git-ignored |
+| `keys/` | Generated key material, `keys/kms/` the keyprovider's KMS keys, `keys/many/` the key set, 99 RSA 3072 customer keys, `keys/kp-tls/` the key service TLS CA and certificates, `keys/signing-ca/` the state that backdates `signing.crt`, `keys/etcd/` the site API server's Secret encryption key, git-ignored |
 | `build/` | ctd-decoder, keyprovider, imgcrypt checkout, node files, manifests, git-ignored |
 | container `encryption-poc-registry` | Shared registry on `127.0.0.1:5010` |
 | kind cluster `encryption-poc` | Control plane plus nine workers, the `poc-key` cases, kubeconfig `build/kubeconfig` |
-| kind cluster `encryption-poc-site` | Control plane plus two workers for `site/`, kubeconfig in `build/site` |
+| kind cluster `encryption-poc-site` | Control plane plus two workers for `site/`, kubeconfig in `build/site`; the key service delivery key in `/var/lib/poc-keyprovider` of the control plane, as on `crio-poc` |
 | images `encryption-poc-node-hsm`, `encryption-poc-node-tpm` | Local kind node images with SoftHSM2 and a software TPM, for the `hsm` and `tpm` workers |
 | QEMU VM `crio-poc` | CRI-O node with a kubeadm cluster, disk and state in `build/crio`, SSH on `127.0.0.1:2210`, API on `127.0.0.1:2213` |
 | QEMU VM `crio-worker-poc` | CRI-O worker of that cluster for `site/`, disk and state in `build/crio-worker`, SSH on `127.0.0.1:2212`, linked to `crio-poc` over UDP `127.0.0.1:2220` and `2221` |

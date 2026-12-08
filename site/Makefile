@@ -34,8 +34,6 @@ AT_REST_crio := plaintext
 # secretbox stands in for the KMS v2 provider a production cluster uses; its
 # key is a file on the control plane.
 ETCD_KEYS := $(KEYS)/etcd
-# The CRI-O control plane VM, for commands over SSH
-CRIO_CP_VM := VM_DIR=$(BUILD)/crio VM_NAME=crio-poc VM_PORT=2210 VM_IMAGE=noble.img VM_MEM=8192
 
 KCFG_containerd := $(T)/kubeconfig
 KCFG_crio := $(BUILD)/crio/kubeconfig
@@ -64,13 +62,14 @@ RELEASE = $(call ref,$(1),site/release,flow)
 CHAIN = $(shell skopeo inspect --config --tls-verify=false $(call REF,plain) | jq -r '.rootfs.diff_ids[0]')
 # $(call cases,runtime,node): cases.sh on that runtime's cluster and node
 cases = RUNTIME=$(1) KYVERNO=$(KYVERNO_$(1)) KUBECONFIG=$(KCFG_$(1)) REG=$(REG_$(1)) KEYS=$(KEYS) CHAIN=$(CHAIN) NODE=$(2) \
+	PROVIDER=$(PROVIDER) SITE_KEY=$(SITE_KEY) AT_REST=$(AT_REST_$(1)) CP_VM='$(CRIO_CP_VM)' \
 	$(CRIO_WORKER_VM) ./cases.sh
 
-.PHONY: all check-tools images kind-cluster cluster tools node-setup-tests key-service-tests \
+.PHONY: all check-tools images kind-cluster cluster tools node-setup-tests key-service-tests key-set-tests \
 	secret-at-rest encrypted-only-tests multi-arch-tests installed-site-tests airgap-tests flow test clean
 
 all:
-	@echo "targets: test flow node-setup-tests key-service-tests secret-at-rest encrypted-only-tests"
+	@echo "targets: test flow node-setup-tests key-service-tests key-set-tests secret-at-rest encrypted-only-tests"
 	@echo "         multi-arch-tests installed-site-tests airgap-tests"
 	@echo "         clean; append -containerd or -crio for one runtime"
 
@@ -79,7 +78,7 @@ check-tools: check-base
 	$(call require,kubectl,https://kubernetes.io/docs/tasks/tools/)
 
 images:
-	$(MAKE) -C ../encrypt release-image layers-image multi-image
+	$(MAKE) -C ../encrypt release-image layers-image multi-image keyset-image
 
 # $(call kind-worker,node setup label): a worker that joins with the setup
 # taint; the label selects whether the node-setup DaemonSet runs on it
@@ -174,7 +173,7 @@ tools: check-tools registry $(PROVIDER)
 	@$(MAKE) -s --no-print-directory $(T)/tools.digest
 
 # $(call deploy,runtime): the key service with its Secrets, the node case,
-# and the node-setup DaemonSet
+# the node-setup DaemonSet, and the keys delivered to the key service
 define deploy
 	@$(KUBECTL_$(1)) get ns poc-system >/dev/null 2>&1 || $(KUBECTL_$(1)) create ns poc-system >/dev/null
 	@$(KUBECTL_$(1)) -n poc-system create secret generic keyprovider-kms \
@@ -185,6 +184,7 @@ define deploy
 	@$(call cases,$(1),$(NODE_$(1))) case service client
 	@for f in keyprovider.yaml node-setup.yaml; do \
 		sed 's|__IMAGE__|$(call TOOLS,$(1))|' $$f | $(KUBECTL_$(1)) apply -f - >/dev/null; done
+	@$(call cases,$(1),$(NODE_$(1))) deliver
 endef
 
 # $(call ready,runtime): the DaemonSets rolled out on every enabled node
@@ -225,17 +225,17 @@ key-service-tests-%: setup-%
 	@echo "== $*: key service, no key file on the node"
 	@$(call cases,$*,$(NODE_$*)) key-service $(call RELEASE,$*)
 
+key-set-tests-%: setup-%
+	@echo "== $*: key set, the customer key delivered wrapped to the key service"
+	@$(call cases,$*,$(NODE_$*)) key-set $(call ref,$*,alpine,enc-keyset) $(call ref,$*,alpine,enc-keyset-others) \
+		$(call ref,$*,alpine,enc-keyset-jwe)
+
 secret-at-rest-%: setup-%
-	@$(call cases,$*,$(NODE_$*)) secret-at-rest $(AT_REST_$*)
+	@$(call cases,$*,$(NODE_$*)) secret-at-rest
 
 encrypted-only-tests-%: policy-%
 	@echo "== $*: admitting encrypted images only"
-	@echo "FINDING: an ImageValidatingPolicy needs an attestor even when no rule verifies a signature:"
-	@./policy.sh flow none > $(T)/policy-encrypted-bare.yaml
-	@if out=$$($(KUBECTL_$*) apply --dry-run=server -f $(T)/policy-encrypted-bare.yaml 2>&1); then \
-		echo "[FAIL] policy without an attestor accepted"; exit 1; fi; \
-	grep -q 'spec.attestors: Required value' <<<"$$out" || { echo "[FAIL] $$out"; exit 1; }; \
-	echo "[OK] encryption policy without an attestor refused: spec.attestors: Required value"
+	@$(call cases,$*,$(NODE_$*)) attestor
 	@$(call cases,$*,$(NODE_$*)) encrypted-only $(call RELEASE,$*) $(call ref,$*,build/alpine,plain) \
 		$(call ref,$*,alpine,app-enc-top) $(call TOOLS,$*)
 
@@ -250,32 +250,16 @@ installed-site-tests-%: setup-%
 	@echo "== $*: encrypting an installed site"
 	@$(call cases,$*,$(FRESH_$*)) installed-site $(END_$*) $(call ref,$*,build/alpine,plain) $(call RELEASE,$*)
 
-# $(call airgap,runtime,on|off): every node of the runtime's cluster cut off
-# from the internet, or restored
-airgap = $(if $(filter crio,$(1)), \
-	$(CRIO_CP_VM) ../crio/vm.sh ssh 'sudo sh -s $(2)' < airgap.sh && \
-	$(CRIO_WORKER_VM) ../crio/vm.sh ssh 'sudo sh -s $(2)' < airgap.sh, \
-	f=0; for n in $$(kind get nodes --name $(CLUSTER)); do docker exec -i $$n sh -s $(2) < airgap.sh || f=1; done; \
-	[ $$f = 0 ])
-
-# Kyverno's own images, which a site serves from its registry, pulled onto
-# every node while egress is still there: Kyverno restarted may land on any.
+# Kyverno's own images, pre-pulled onto every node by the airgap case
 kyverno_images = $(shell sed -n 's/^ *image: "\(.*\)"$$/\1/p' $(call kyverno_yaml,$(1)))
-prepull = $(if $(filter crio,$(1)), \
-	for vm in '$(CRIO_CP_VM)' '$(CRIO_WORKER_VM)'; do \
-		env $$vm ../crio/vm.sh ssh 'for i in $(2); do sudo crictl pull $$i >/dev/null || exit 1; done' || exit 1; done, \
-	for n in $$(kind get nodes --name $(CLUSTER)); do \
-		for i in $(2); do docker exec $$n crictl pull $$i >/dev/null || exit 1; done; done)
 
 # Admission, the key service and decryption with no egress, Kyverno
 # restarted so it holds nothing fetched before. Egress is restored at the
 # end, whatever the result.
 airgap-tests-%: policy-%
 	@echo "== $*: air-gapped: no egress from any node"
-	@$(call prepull,$*,$(call kyverno_images,$*))
-	@rc=0; { $(call airgap,$*,on); } && \
-		$(call cases,$*,$(NODE_$*)) airgap $(call RELEASE,$*) $(call ref,$*,build/alpine,plain) || rc=1; \
-	$(call airgap,$*,off); exit $$rc
+	@$(call cases,$*,$(NODE_$*)) airgap $(call RELEASE,$*) $(call ref,$*,build/alpine,plain) \
+		$(call kyverno_images,$*)
 
 # The whole flow in order. Each step is idempotent, so a step done before
 # only checks its state.
@@ -289,6 +273,7 @@ flow-%:
 
 node-setup-tests: $(addprefix node-setup-tests-,$(RUNTIMES))
 key-service-tests: $(addprefix key-service-tests-,$(RUNTIMES))
+key-set-tests: $(addprefix key-set-tests-,$(RUNTIMES))
 secret-at-rest: $(addprefix secret-at-rest-,$(RUNTIMES))
 encrypted-only-tests: $(addprefix encrypted-only-tests-,$(RUNTIMES))
 multi-arch-tests: $(addprefix multi-arch-tests-,$(RUNTIMES))
@@ -296,7 +281,7 @@ installed-site-tests: $(addprefix installed-site-tests-,$(RUNTIMES))
 airgap-tests: $(addprefix airgap-tests-,$(RUNTIMES))
 flow: $(addprefix flow-,$(RUNTIMES))
 
-test: node-setup-tests key-service-tests secret-at-rest encrypted-only-tests multi-arch-tests \
+test: node-setup-tests key-service-tests key-set-tests secret-at-rest encrypted-only-tests multi-arch-tests \
 	installed-site-tests airgap-tests flow
 	@echo "[OK] site: all tests passed"
 

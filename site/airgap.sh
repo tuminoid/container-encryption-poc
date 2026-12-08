@@ -1,7 +1,7 @@
 #!/bin/sh
 # Cuts a node off from every destination but private, loopback and
 # link-local addresses, as at an air-gapped site, or restores it. Runs as root
-# on the node, read from stdin: sh -s on|off.
+# on the node: site/cases.sh sends it to bash -s after "set -- on|off".
 #
 # The registry, the cluster networks and, in the CRI-O VMs, the host at
 # 10.0.2.2 stay reachable; the internet does not.

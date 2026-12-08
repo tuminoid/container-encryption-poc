@@ -1,11 +1,17 @@
 # Key service: the keyprovider in serve mode, TLS 1.3 with required client
-# certificates, unwrapping layer keys with the KMS key from the Secret
-# keyprovider-kms. Once as a Deployment behind a Service with a fixed
-# cluster IP, as nodes resolve no cluster DNS names, and once as a
-# DaemonSet in the host network serving its own node on 127.0.0.1. The
-# DaemonSet mounts the KMS key on the node it serves: it shows the local
-# transport only, not a node without the key. The Secrets are written by
-# make. __IMAGE__ is the tools image by digest.
+# certificates. Once as a Deployment behind a Service with a fixed cluster
+# IP, as nodes resolve no cluster DNS names, and once as a DaemonSet in the
+# host network serving its own node on 127.0.0.1.
+#
+# The Deployment serves one provider per port: poc unwraps with the KMS key
+# from the Secret keyprovider-kms; rsa with the site's customer key of the
+# key set from the Secret keyprovider-delivered, which holds it wrapped to the
+# service's delivery key. The service makes that key pair on first ask, in a
+# hostPath on its node, and unwraps the delivered key when it uses it.
+#
+# The DaemonSet serves poc only and mounts the KMS key on the node it serves:
+# it shows the local transport only, not a node without the key. The
+# Secrets are written by make. __IMAGE__ is the tools image by digest.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -20,6 +26,8 @@ spec:
     metadata:
       labels:
         app: keyprovider
+      annotations:
+        kubectl.kubernetes.io/default-container: keyprovider
     spec:
       terminationGracePeriodSeconds: 0
       # On the control plane, so the KMS key Secret is never mounted on a
@@ -33,7 +41,7 @@ spec:
       containers:
       - name: keyprovider
         image: __IMAGE__
-        command: [/bin/poc-keyprovider, serve, /kms, /tls, ":50051"]
+        command: [/bin/poc-keyprovider, serve, kms, /kms, /tls, ":50051"]
         ports:
         - containerPort: 50051
         readinessProbe:
@@ -42,6 +50,18 @@ spec:
         volumeMounts:
         - {name: kms, mountPath: /kms, readOnly: true}
         - {name: tls, mountPath: /tls, readOnly: true}
+      - name: rsa
+        image: __IMAGE__
+        command: [/bin/poc-keyprovider, serve, rsa, /delivered, /tls, ":50053", /delivery]
+        ports:
+        - containerPort: 50053
+        readinessProbe:
+          tcpSocket:
+            port: 50053
+        volumeMounts:
+        - {name: delivered, mountPath: /delivered, readOnly: true}
+        - {name: delivery, mountPath: /delivery}
+        - {name: tls, mountPath: /tls, readOnly: true}
       volumes:
       - name: kms
         secret:
@@ -49,6 +69,15 @@ spec:
       - name: tls
         secret:
           secretName: keyprovider-tls
+      # Written after the service made its delivery key pair
+      - name: delivered
+        secret:
+          secretName: keyprovider-delivered
+          optional: true
+      - name: delivery
+        hostPath:
+          path: /var/lib/poc-keyprovider
+          type: DirectoryOrCreate
 ---
 apiVersion: v1
 kind: Service
@@ -60,7 +89,8 @@ spec:
   selector:
     app: keyprovider
   ports:
-  - port: 50051
+  - {name: poc, port: 50051}
+  - {name: rsa, port: 50053}
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -89,7 +119,7 @@ spec:
       containers:
       - name: keyprovider
         image: __IMAGE__
-        command: [/bin/poc-keyprovider, serve, /kms, /tls, "127.0.0.1:50052"]
+        command: [/bin/poc-keyprovider, serve, kms, /kms, /tls, "127.0.0.1:50052"]
         volumeMounts:
         - {name: kms, mountPath: /kms, readOnly: true}
         - {name: tls, mountPath: /tls, readOnly: true}

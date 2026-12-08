@@ -62,18 +62,19 @@ endef
 KYVERNO_SHA256_v1.19.2 := 4f785937dc7fe49a0731108b15def1538923c73d9236255bc69d94d498037969
 KYVERNO_SHA256_v1.20.0 := a93cbe980ce77142f6a5b2c0fdee72a2aaa7b1d0434116d2adbed1909dc9483e
 
-.PHONY: check-base registry keys plain kms pq provider
+.PHONY: check-base registry keys plain kms provider
 
-# Keyprovider: a static Go command from keyprovider/, Go 1.26 for crypto/hpke.
-# Mode kms wraps with AES-256 keys from a directory standing in for a KMS;
-# KMS_KEY is the key ID images are encrypted for. Mode pq wraps with HPKE and
-# the X-Wing hybrid KEM (ML-KEM-768 plus X25519) for the key pair PQ_KEY in PQ.
+# Keyprovider: a static Go command from keyprovider/. Mode kms wraps with
+# AES-256 keys from a directory standing in for a KMS; KMS_KEY is the key ID
+# images are encrypted for. Mode rsa wraps to the key set, see encrypt/.
 PROVIDER := $(BUILD)/poc-keyprovider
-GO_MIN := 1.26
+# 1.26.3: the go directive of the imgcrypt ctd-decoder module containerd/ builds
+GO_MIN := 1.26.3
 KMS := $(KEYS)/kms
 KMS_KEY := image-key
-PQ := $(KEYS)/pq
-PQ_KEY := image-pq
+# The site's customer key, one of the key set in keys/many, and the key its
+# key service holds.
+SITE_KEY := r01
 # Host keyprovider configuration of the kms mode, written by encrypt/.
 KEYPROVIDER_CONF := $(BUILD)/keyprovider.json
 
@@ -84,8 +85,10 @@ NODE_IMAGE := kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a2659
 TPM_IMAGE := encryption-poc-node-tpm:v1.37.0-r2
 # imgcrypt ctd-decoder built with cgo by containerd/, for containerd nodes
 CTD_DECODER := $(BUILD)/ctd-decoder
-# The CRI-O worker VM of the kubeadm cluster, for crio/vm.sh; crio/ adds the
-# link to the control plane VM when it starts it.
+# The CRI-O VMs of the kubeadm cluster, for crio/vm.sh from crio/ or site/;
+# crio/ adds the forwarded API port and the link between them when it starts
+# them.
+CRIO_CP_VM := VM_DIR=$(BUILD)/crio VM_NAME=crio-poc VM_PORT=2210 VM_IMAGE=../crio/noble.img VM_MEM=8192
 CRIO_WORKER_VM := VM_DIR=$(BUILD)/crio-worker VM_NAME=crio-worker-poc VM_PORT=2212 \
 	VM_IMAGE=../crio/noble.img VM_MEM=4096
 
@@ -101,6 +104,7 @@ check-base:
 	$(call require,docker,https://docs.docker.com/engine/install/)
 	$(call require,jq,sudo apt install jq)
 	$(call require,openssl,sudo apt install openssl)
+	$(call require,curl,sudo apt install curl)
 	$(call require,skopeo,CGO_ENABLED=1 go install -tags "containers_image_openpgp exclude_graphdriver_btrfs" go.podman.io/skopeo/cmd/skopeo@v$(SKOPEO_MIN))
 	$(call min-version,skopeo,$(shell skopeo --version 2>/dev/null | awk '{print $$3}'),$(SKOPEO_MIN))
 
@@ -132,12 +136,7 @@ $(PROVIDER): $(ROOT)/keyprovider/main.go $(ROOT)/keyprovider/go.mod
 	@mkdir -p $(BUILD)
 	cd $(ROOT)/keyprovider && CGO_ENABLED=0 go build -trimpath -o $(PROVIDER) .
 
-pq: $(PROVIDER) keys
-	@test -f $(PQ)/$(PQ_KEY).key || { \
-		$(PROVIDER) keygen $(PQ) $(PQ_KEY); \
-		echo "OK: X-Wing key pair $(PQ_KEY) in $(PQ)"; }
-
-provider: $(PROVIDER) kms pq
+provider: $(PROVIDER) kms
 
 # Plaintext source image in the local registry.
 plain: registry

@@ -7,15 +7,16 @@
 # usage: cases.sh <check>
 #
 # environment, exported by the Makefile: REGISTRY, REPO, REGISTRY_NAME,
-#   KEYS, BUILD, ASSERT, PROVIDER, PQ_CONF, PQ_WRONG, PQ_KEY, BUILD_REPO,
+#   KEYS, BUILD, ASSERT, BUILD_REPO,
 #   RELEASE_REPO, SITE_RELEASE, CHART_REF, CHART_LAYER, SRC_IMAGE,
-#   SRC_IMAGE_ARM64, KMS_KEY
+#   SRC_IMAGE_ARM64, KMS_KEY, SITE_KEY
 
 set -euo pipefail
 
 : "${REGISTRY:?}" "${REPO:?}" "${REGISTRY_NAME:?}" "${KEYS:?}" "${BUILD:?}" "${ASSERT:?}" \
-    "${PROVIDER:?}" "${PQ_CONF:?}" "${PQ_WRONG:?}" "${PQ_KEY:?}" "${BUILD_REPO:?}" "${RELEASE_REPO:?}" \
-    "${SITE_RELEASE:?}" "${CHART_REF:?}" "${CHART_LAYER:?}" "${SRC_IMAGE:?}" "${SRC_IMAGE_ARM64:?}" "${KMS_KEY:?}"
+    "${BUILD_REPO:?}" "${RELEASE_REPO:?}" \
+    "${SITE_RELEASE:?}" "${CHART_REF:?}" "${CHART_LAYER:?}" "${SRC_IMAGE:?}" "${SRC_IMAGE_ARM64:?}" "${KMS_KEY:?}" \
+    "${SITE_KEY:?}"
 TLS=(--src-tls-verify=false --dest-tls-verify=false)
 ERR=
 
@@ -29,11 +30,15 @@ ref() { echo "docker://${REGISTRY}/${REPO}:$1"; }
 copy() { skopeo copy -q "${TLS[@]}" "$@"; }
 digest() { skopeo inspect --tls-verify=false --format '{{.Digest}}' "$1"; }
 manifest() { skopeo inspect --raw --tls-verify=false "$1"; }
-diff_ids() { skopeo inspect --config --tls-verify=false "$1" | jq -c .rootfs.diff_ids; }
 blobs() { manifest "$1" | jq -c '[.layers[].digest]'; }
 stored() { manifest "$1" >/dev/null 2>&1; }
-# same_layers <decrypted> <plaintext>: the uncompressed layers are identical
-same_layers() { [[ "$(diff_ids "$1")" == "$(diff_ids "$2")" ]]; }
+# same_layers <decrypted> <plaintext>: the layer blobs are identical. The
+# config, and its diff IDs, are the same encrypted or not, so only the blobs
+# show the layers decrypted.
+same_layers() {
+    local a
+    a="$(blobs "$1")" && [[ -n "${a}" && "${a}" == "$(blobs "$2")" ]]
+}
 # refused <pattern> <command...>: the command fails with the pattern, a
 # basic regular expression, in its error output, which is left in ERR
 refused() {
@@ -54,29 +59,6 @@ provider() {
     refused 'KMS unavailable' copy --encryption-key provider:poc:absent "$(ref plain)" "$(ref enc-provider-nokms)"
     ! stored "$(ref enc-provider-nokms)" || fail "an image was pushed despite the KMS outage"
     ok "KMS unavailable at encryption: skopeo fails, nothing pushed"
-}
-
-# The node configuration decrypts with the X-Wing private key; another key
-# pair with the same ID, and the RSA key, do not.
-pq() {
-    "${PROVIDER}" keygen "${PQ_WRONG}" "${PQ_KEY}"
-    OCICRYPT_KEYPROVIDER_CONFIG="${PQ_CONF}/node.json" \
-        copy --decryption-key provider:pq "$(ref enc-pq)" "$(ref dec-pq)"
-    same_layers "$(ref dec-pq)" "$(ref plain)" || fail "dec-pq differs from plaintext"
-    ok "dec-pq matches plaintext layers, encrypted with the public key only"
-    refused 'message authentication failed' env OCICRYPT_KEYPROVIDER_CONFIG="${PQ_CONF}/wrong.json" \
-        skopeo copy -q "${TLS[@]}" --decryption-key provider:pq "$(ref enc-pq)" "$(ref dec-pq-wrong)"
-    ok "enc-pq: wrong X-Wing key rejected, HPKE authentication fails"
-    refused 'missing private key' env -u OCICRYPT_KEYPROVIDER_CONFIG \
-        skopeo copy -q "${TLS[@]}" --decryption-key "${KEYS}/enc.key" "$(ref enc-pq)" "$(ref dec-pq-rsa)"
-    ok "enc-pq: the RSA key cannot decrypt it"
-}
-
-# enc-pq-jwe has a jwe recipient next to the pq one.
-pq_jwe() {
-    env -u OCICRYPT_KEYPROVIDER_CONFIG \
-        skopeo copy -q "${TLS[@]}" --decryption-key "${KEYS}/enc.key" "$(ref enc-pq-jwe)" "$(ref dec-pq-jwe)"
-    ok "enc-pq-jwe decrypted with enc.key only"
 }
 
 # enc-signing is encrypted for signing.crt, which is expired and allows
@@ -162,8 +144,9 @@ decrypt() {
 # Wrong key: skopeo fails. No key: skopeo copies the image still encrypted,
 # which is the documented behaviour.
 decrypt_expect_fail() {
-    refused . copy --decryption-key "${KEYS}/wrong.key" "$(ref enc-jwe)" "$(ref dec-wrong)"
-    ok "wrong key rejected"
+    refused 'none of the private keys could be used' \
+        copy --decryption-key "${KEYS}/wrong.key" "$(ref enc-jwe)" "$(ref dec-wrong)"
+    ok "wrong key rejected: none of the private keys could be used"
     copy "$(ref enc-jwe)" "$(ref copy-nokey)"
     "${ASSERT}" "$(ref copy-nokey)" jwe >/dev/null
     ok "copy without key stays encrypted"
@@ -300,43 +283,99 @@ encrypt_layers() {
 # enc-many-1 has one recipient; enc-many-100 has 99 others and enc.pub last,
 # the worst case for unwrapping, which tries recipients in order.
 many_recipients() {
-    local m counts one all layers t start ms
+    local m counts layers t sj sp sr got
     echo "FINDING: the recipient count of every layer is readable without any key:"
     m="$(manifest "$(ref enc-many-100)")"
     counts="$(jq -r '[.layers[].annotations["org.opencontainers.image.enc.keys.jwe"]
         | @base64d | fromjson | .recipients | length] | unique | join(",")' <<<"${m}")"
     [[ "${counts}" == 100 ]] || fail "enc-many-100: recipient counts ${counts}"
-    one="$(manifest "$(ref enc-many-1)" | wc -c)"
-    all="$(wc -c <<<"${m}")"
     layers="$(jq '.layers | length' <<<"${m}")"
-    ok "enc-many-100: 100 recipients on each of ${layers} layers, manifest ${all} bytes," \
-        "$(((all - one) / 99 / layers)) bytes per recipient and layer"
+    ok "enc-many-100: 100 recipients on each of ${layers} layers, manifest $(size enc-many-100) bytes"
     for t in enc-many-1 enc-many-100; do
-        start="$(date +%s%N)"
         copy --decryption-key "${KEYS}/enc.key" "$(ref "${t}")" "$(ref "dec-${t}")"
-        ms="$((($(date +%s%N) - start) / 1000000))"
         same_layers "$(ref "dec-${t}")" "$(ref layers-plain)" || fail "dec-${t} differs from layers-plain"
-        ok "${t} decrypts, ${ms} ms (measured, not asserted)"
+        ok "${t} decrypts to the layers-plain blobs"
     done
+    read -r sj sp sr <<<"$(slopes)"
+    echo "FINDING: a customer key adds a recipient to every layer, per type; with RSA 3072 keys,"
+    echo "         bytes per recipient and layer (pkcs11 with SHA-1 OAEP):"
+    got="$(awk -v j="${sj}" -v p="${sp}" -v r="${sr}" -v l="${layers}" \
+        'BEGIN {printf "jwe %d, pkcs11 %d, provider rsa %d", j / l, p / l, r / l}')"
+    [[ "${got}" == "${SIZES}" ]] || fail "recipient sizes: ${got}, README: ${SIZES}"
+    ok "${got}"
+    echo "FINDING: the 4 MiB manifest limit of registry:3 bounds the key set; RSA 3072 customer keys"
+    echo "         that fit a ${layers}-layer image, by the recipient types each key has:"
+    got="jwe $(capacity enc-many-1 "${sj}"), pkcs11 $(capacity enc-many-1-pkcs11 "${sp}")"
+    got+=", provider $(capacity enc-many-1-rsa "${sr}"), jwe and pkcs11 $(capacity enc-many-1-dual "${sj}+${sp}")"
+    [[ "${got}" == "${FIT}" ]] || fail "capacity: ${got}, README: ${FIT}"
+    ok "computed: ${got} (jwe on a base with one RSA 4096 key); all three exactly by manifest-limit"
 }
 
-# 450 recipients on ten layers make a manifest over 4 MiB, built locally in
-# an OCI layout, then pushed.
+# The numbers README.md states; a change upstream fails the run.
+SIZES="jwe 755, pkcs11 733, provider rsa 713"
+FIT="jwe 553, pkcs11 571, provider 586, jwe and pkcs11 281"
+FIT_ALL=190
+
+# All three recipient types for n customer keys, built locally in an OCI
+# layout: SITE_KEY repeated, as the size of a recipient does not depend on
+# which RSA 3072 key it is. The estimate from the slopes is off by a few
+# bytes per key, so a first build at the estimate gives the exact slope.
+# That number fits and is pushed once; one more key is over 4 MiB and
+# refused.
 manifest_limit() {
-    local over="oci:${BUILD}/many-over:over" keys=() size since
-    echo "FINDING: past the 4 MiB manifest limit, registry:3 refuses the push:"
-    rm -rf "${BUILD}/many-over"
-    for _ in $(seq 450); do keys+=(--encryption-key "jwe:${KEYS}/enc.pub"); done
-    copy "${keys[@]}" "$(ref layers-plain)" "${over}"
-    size="$(skopeo inspect --raw "${over}" | wc -c)"
-    [[ "${size}" -gt 4194304 ]] || fail "enc-many-over manifest only ${size} bytes"
+    local sj sp sr n estimate dir="${BUILD}/many-limit" size since
+    read -r sj sp sr <<<"$(slopes)"
+    estimate="$(capacity enc-many-1-all "${sj}+${sp}+${sr}")"
+    rm -rf "${BUILD}/many-limit"
+    all_types "${estimate}" "oci:${dir}:fit"
+    size="$(skopeo inspect --raw "oci:${dir}:fit" | wc -c)"
+    n="$(capacity enc-many-1-all "(${size} - $(size enc-many-1-all)) / (${estimate} - 1)")"
+    echo "FINDING: ${n} customer keys with jwe, pkcs11 and provider recipients fit a ten-layer manifest;"
+    echo "         with one more it is over 4 MiB, and registry:3 refuses the push:"
+    [[ "${n}" == "${FIT_ALL}" ]] || fail "${n} keys fit, README: ${FIT_ALL}"
+    if ((n != estimate)); then
+        all_types "${n}" "oci:${dir}:fit"
+        size="$(skopeo inspect --raw "oci:${dir}:fit" | wc -c)"
+    fi
+    "${ASSERT}" "oci:${dir}:fit" jwe pkcs11 provider.rsa >/dev/null
+    ((size <= LIMIT)) || fail "${n} keys: manifest ${size} bytes"
+    stored "$(ref enc-many-limit)" || copy "oci:${dir}:fit" "$(ref enc-many-limit)"
+    "${ASSERT}" "$(ref enc-many-limit)" jwe pkcs11 provider.rsa >/dev/null
+    ok "${n} keys: manifest ${size} bytes, pushed"
+    all_types "$((n + 1))" "oci:${dir}:over"
+    "${ASSERT}" "oci:${dir}:over" jwe pkcs11 provider.rsa >/dev/null
+    size="$(skopeo inspect --raw "oci:${dir}:over" | wc -c)"
+    ((size > LIMIT)) || fail "$((n + 1)) keys: manifest only ${size} bytes"
     since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    refused 'manifest invalid' copy "${over}" "$(ref enc-many-over)"
+    refused 'manifest invalid' copy "oci:${dir}:over" "$(ref enc-many-over)"
     docker logs --since "${since}" "${REGISTRY_NAME}" 2>&1 | grep -q 'request body too large' ||
         fail "registry log does not show the body size limit"
     ! stored "$(ref enc-many-over)" || fail "enc-many-over was stored"
-    ok "450 recipients on 10 layers, manifest ${size} bytes: push refused, request body too large"
-    rm -rf "${BUILD}/many-over"
+    ok "$((n + 1)) keys: manifest ${size} bytes, push refused, request body too large"
+    rm -rf "${BUILD}/many-limit"
+}
+
+# The manifest size limit of registry:3, distribution's maxManifestBodySize
+LIMIT=4194304
+# size <tag>: manifest size in bytes
+size() { manifest "$(ref "$1")" | wc -c; }
+# slopes: bytes per customer key over the whole manifest, jwe pkcs11 provider;
+# enc-many-100 has 99 RSA 3072 keys more than enc-many-1, the 99 images 98
+slopes() {
+    awk -v j1="$(size enc-many-1)" -v j="$(size enc-many-100)" -v p1="$(size enc-many-1-pkcs11)" \
+        -v p="$(size enc-many-99-pkcs11)" -v r1="$(size enc-many-1-rsa)" -v r="$(size enc-many-99-rsa)" \
+        'BEGIN {printf "%f %f %f\n", (j - j1) / 99, (p - p1) / 98, (r - r1) / 98}'
+}
+# capacity <one-key tag> <bytes per key>: the keys under LIMIT
+capacity() { awk -v b="$(size "$1")" -v l="${LIMIT}" "BEGIN {print 1 + int((l - b) / ($2))}"; }
+# all_types <n> <destination>: layers-plain for n keys, every type
+all_types() {
+    local keys=() i
+    for ((i = 0; i < $1; i++)); do
+        keys+=(--encryption-key "jwe:${KEYS}/many/${SITE_KEY}.pub" --encryption-key "pkcs11:${KEYS}/many/${SITE_KEY}.pub"
+            --encryption-key "provider:rsa:${SITE_KEY}")
+    done
+    copy "${keys[@]}" "$(ref layers-plain)" "$2"
 }
 
 # skopeo copies the chart artifact but encrypts only image layer media types.
@@ -405,7 +444,7 @@ config() { manifest "$1" | jq -r .config.digest; }
 
 # multi-enc: multi-plain encrypted with --multi-arch all
 multi_arch() {
-    local repo="docker://${REGISTRY}/${REPO}" arch d p dec="docker://${REGISTRY}/dec/${REPO}:multi"
+    local repo="docker://${REGISTRY}/${REPO}" arch d p dec="docker://${REGISTRY}/dec/${REPO}:multi" host out
     [[ "$(manifest "$(ref multi-enc)" | jq -r .mediaType)" == application/vnd.oci.image.index.v1+json &&
         "$(platforms "$(ref multi-enc)" | cut -d' ' -f1 | paste -sd,)" == amd64,arm64 ]] ||
         fail "multi-enc is not an index of amd64 and arm64"
@@ -425,12 +464,19 @@ multi_arch() {
     ok "multi-enc decrypts, every platform, to the exact plaintext layer blobs"
     echo "FINDING: without --multi-arch all, skopeo encrypts the host platform alone and writes it"
     echo "         as a single image, without a warning; the other platforms are dropped:"
-    stored "$(ref multi-enc-system)" ||
-        copy --encryption-key provider:poc:"${KMS_KEY}" "$(ref multi-plain)" "$(ref multi-enc-system)"
-    [[ "$(manifest "$(ref multi-enc-system)" | jq -r '.mediaType, (.manifests | length)' | paste -sd' ')" == \
-        "application/vnd.oci.image.manifest.v1+json 0" ]] || fail "multi-enc-system is not a single image"
-    "${ASSERT}" "$(ref multi-enc-system)" provider.poc >/dev/null
-    ok "multi-enc-system: one encrypted linux/amd64 image, no index, arm64 gone"
+    host="$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')"
+    rm -rf "${BUILD}/multi-system"
+    out="$(skopeo copy -q --src-tls-verify=false --encryption-key provider:poc:"${KMS_KEY}" \
+        "$(ref multi-plain)" "oci:${BUILD}/multi-system:enc" 2>&1)" || fail "multi-system: ${out}"
+    [[ -z "${out}" ]] || fail "skopeo warned: ${out}"
+    [[ "$(skopeo inspect --raw "oci:${BUILD}/multi-system:enc" | jq -r '.mediaType, (.manifests | length)' |
+        paste -sd' ')" == "application/vnd.oci.image.manifest.v1+json 0" &&
+        "$(skopeo inspect --config "oci:${BUILD}/multi-system:enc" | jq -r .architecture)" == "${host}" ]] ||
+        fail "multi-system is not a single ${host} image"
+    "${ASSERT}" "oci:${BUILD}/multi-system:enc" provider.poc >/dev/null
+    rm -rf "${BUILD}/multi-system"
+    ok "without --multi-arch all: one encrypted linux/${host} image, no index, the other platform gone," \
+        "nothing on stderr"
 }
 
 # An encrypted image and the plaintext image it came from: encryption

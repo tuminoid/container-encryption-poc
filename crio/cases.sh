@@ -17,11 +17,16 @@ KEYS=/etc/crio/keys
 fail=0
 
 # The kubelet removes pods it did not create, including the crictl test pod.
-# Pause it for these cases; the control plane containers keep running.
+# Pause it for these cases; the control plane containers keep running. On
+# exit, however it ends, the key directory holds enc.key only: a file there
+# CRI-O cannot use would fail every pull on the node, the site's included.
+on_exit='keys enc.key'
 if systemctl is-active --quiet kubelet; then
     sudo systemctl stop kubelet
-    trap 'sudo systemctl start kubelet' EXIT
+    on_exit+='; sudo systemctl start kubelet'
 fi
+# shellcheck disable=SC2064 # the command list is complete now
+trap "${on_exit}" EXIT
 
 # Only POC images and the POC test pod are touched: the VM also runs a
 # kubeadm control plane on the same CRI-O.
@@ -36,7 +41,7 @@ clear_pod() {
 # keys <file>...: exactly these files from /tmp/poc-keys in the key directory
 keys() {
     sudo mkdir -p "${KEYS}"
-    sudo rm -f "${KEYS}/enc.key" "${KEYS}/enc.crt" "${KEYS}/wrong.key" "${KEYS}/enc.yaml" "${KEYS}/tpm.yaml"
+    sudo rm -f "${KEYS}/enc.key" "${KEYS}/enc.pub" "${KEYS}/enc.crt" "${KEYS}/wrong.key" "${KEYS}/enc.yaml" "${KEYS}/tpm.yaml"
     for f in "$@"; do
         sudo install -m 600 "/tmp/poc-keys/${f}" "${KEYS}/${f}"
     done
@@ -164,7 +169,7 @@ run_cached jwe-cached-no-key
 keys enc.key
 expect at-rest-fill "${R}:enc-jwe" ok
 f="/var/lib/containers/storage/overlay/${LAYER#sha256:}/diff/etc/alpine-release"
-v="$( [[ -n "${f}" ]] && sudo cat "${f}" 2>/dev/null || true)"
+v="$(sudo cat "${f}" 2>/dev/null || true)"
 if [[ -n "${v}" ]]; then
     echo "FINDING: plaintext layer on the node: ${f} = ${v}"
 else
@@ -188,19 +193,11 @@ expect provider-no-key-file "${R}:enc-provider" ok
 sudo rm -f /etc/poc-kms/image-key.key
 expect provider-kms-down "${R}:enc-provider" fail 'KMS unavailable'
 
-echo "Post-quantum: the provider unwraps with the X-Wing private key:"
-sudo install -d -m 700 /etc/poc-pq
-sudo install -m 600 /tmp/poc-keys/pq.key /etc/poc-pq/image-pq.key
-expect pq-no-key-file "${R}:enc-pq" ok
-sudo rm -f /etc/poc-pq/image-pq.key
-expect pq-key-removed "${R}:enc-pq" fail 'image-pq.key: no such file'
-echo "FINDING: on CRI-O too, an X-Wing key in the key directory breaks all pulls,"
+echo "FINDING: on CRI-O too, a public key file in the key directory breaks all pulls,"
 echo "         plaintext images included:"
-keys enc.key
-sudo install -m 600 /tmp/poc-keys/pq.key "${KEYS}/image-pq.key"
-expect jwe-with-pq-key-file "${R}:enc-jwe" fail 'Unknown decryption key type'
-expect plain-with-pq-key-file "${R}:plain" fail 'Unknown decryption key type'
-sudo rm -f "${KEYS}/image-pq.key"
+keys enc.key enc.pub
+expect jwe-with-public-key-file "${R}:enc-jwe" fail 'Unknown decryption key type'
+expect plain-with-public-key-file "${R}:plain" fail 'Unknown decryption key type'
 
 clear_images
 exit "${fail}"

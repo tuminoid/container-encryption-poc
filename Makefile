@@ -34,10 +34,9 @@ move:
 	$(MAKE) -C encrypt transport transport-docker-archive layout
 
 # Keys: an HSM and a TPM holding the customer key, delivered wrapped, a
-# customer key replaced, the post-quantum wrap
+# customer key replaced
 node-keys:
-	$(MAKE) -C encrypt encrypt-pq
-	$(MAKE) -C containerd hsm-tests key-change-tests tpm-tests pq-tests
+	$(MAKE) -C containerd hsm-tests key-change-tests tpm-tests
 	$(MAKE) -C crio distro-tests
 
 # Nodes: what containerd and CRI-O do with an encrypted image at pull, with a
@@ -46,10 +45,10 @@ nodes:
 	$(MAKE) -C containerd decrypt-tests cached-image plaintext-at-rest provider-tests
 	$(MAKE) -C crio runtime-tests
 
-# A site, on both runtimes: node setup by a DaemonSet, a key service,
-# admission of encrypted images only, Secrets at rest, the flow end to end
+# A site, on both runtimes: node setup by a DaemonSet, a key service holding
+# a customer key delivered wrapped, admission of encrypted images only, Secrets at rest, the flow end to end
 site:
-	$(MAKE) -C site node-setup-tests key-service-tests secret-at-rest encrypted-only-tests \
+	$(MAKE) -C site node-setup-tests key-service-tests key-set-tests secret-at-rest encrypted-only-tests \
 		multi-arch-tests flow
 
 # An installed site moved from plaintext to encrypted images in place
@@ -75,7 +74,7 @@ clean:
 	-$(MAKE) -C site clean
 	-$(MAKE) -C crio clean
 	-$(MAKE) -C containerd clean
-	-docker rm -f $(REGISTRY_NAME)
+	-docker rm -f -v $(REGISTRY_NAME)
 	-docker rmi $(REGISTRY)/$(REPO):app-plain $(REGISTRY)/$(REPO):layers-plain \
 		$(REGISTRY)/$(REPO):chart-plain
 	rm -rf ./keys ./build

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Assert that every layer of an image is encrypted and carries a wrapped key
-# for each given recipient scheme. skopeo does not warn when it leaves an image
-# unencrypted, so every encrypt step is followed by this check. For an image
+# for each given recipient scheme. skopeo is reported to leave an image
+# unencrypted without a warning, so every encrypt step is followed by this
+# check. For an image
 # index, every platform image is checked; the index itself is never encrypted.
 #
 # usage: assert-encrypted.sh <docker://ref> <scheme>...   (scheme: jwe, pkcs7, pkcs11, provider.<name>)

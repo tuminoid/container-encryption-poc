@@ -5,7 +5,7 @@
 #
 # usage: node.sh transfer-node | local-node | hsm-token
 #        node.sh no-fallback | plaintext-at-rest
-#        node.sh without <file> <command...>
+#        node.sh without <file> <command...> | without-token <command...>
 #        node.sh with <directory> <file>... -- <command...>
 #        node.sh hsm-no-config <image> | provider-keys <image>
 #        node.sh key-change <old key image> <new key image>
@@ -95,10 +95,11 @@ hsm_token() {
 # The local node decrypted through its explicit setting: containerd did not
 # log kind's implicit fallback.
 no_fallback() {
-    local n pid
+    local n pid log
     n="$(node local)"
     pid="$(docker exec "${n}" systemctl show -p MainPID --value containerd)"
-    ! docker exec "${n}" journalctl --no-pager "_PID=${pid}" | grep -q 'Falling back to local image pull' ||
+    log="$(docker exec "${n}" journalctl --no-pager "_PID=${pid}")" || fail "${n}: no containerd journal"
+    ! grep -q 'Falling back to local image pull' <<<"${log}" ||
         fail "${n} used the implicit fallback, not the explicit setting"
     ok "${n}: local pull by explicit setting, no implicit fallback"
 }
@@ -123,6 +124,14 @@ without() {
     shift
     mv "${f}" "${f}.off"
     on_exit mv "${f}.off" "${f}"
+    "$@"
+}
+
+# without-token <command...>: run the command with the hsm node's SoftHSM2
+# token deleted, and import enc.key into a new one afterwards
+without_token() {
+    docker exec "$(node hsm)" softhsm2-util --delete-token --token poc >/dev/null
+    on_exit hsm_token
     "$@"
 }
 
@@ -205,8 +214,8 @@ key_change() {
 # A wrapped RSA 4096 key does not reach the SoftHSM2 token.
 hsm_rsa4096() {
     local out
-    echo "FINDING: pkcs11-tool 0.26 reads at most 2048 bytes to unwrap, a wrapped RSA"
-    echo "         4096 key is 2384; the replacement customer key is RSA 3072:"
+    echo "FINDING: a wrapped RSA 4096 key does not import with pkcs11-tool 0.26, an RSA"
+    echo "         3072 key does; the replacement customer key is RSA 3072:"
     if out="$("${HERE}/hsm-deliver.sh" "$(node hsm)" "${HSM_PIN}" "${KEYS}/wrong.key" wrong 03 2>&1)"; then
         fail "wrapped RSA 4096 key accepted"
     fi

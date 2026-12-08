@@ -2,24 +2,31 @@
 # Site cases on one cluster, run from the host with kubectl. The node
 # under test is set up by the node-setup DaemonSet only; this script changes
 # the node case through its Secrets and ConfigMap, and reads node state for
-# the assertions. Resetting a node to stock, for the before and after case,
-# is the only change it makes on a node directly.
+# the assertions. It changes nodes directly only to reset one to stock, for
+# the before and after case, and to pull Kyverno's images onto every node
+# and cut their egress, for the air gap case.
 #
 # usage: cases.sh case <provider> <client cert> [key file...]
+#        cases.sh deliver
 #        cases.sh policy <namespace>
 #        cases.sh node-setup bare|setup <image>
 #        cases.sh key-service <image>
-#        cases.sh secret-at-rest plaintext|encrypted
+#        cases.sh key-set <key set> <key set without the site's key> <jwe>
+#        cases.sh secret-at-rest
+#        cases.sh attestor
 #        cases.sh encrypted-only <encrypted> <plaintext> <partly encrypted> <setup image>
 #        cases.sh multi-arch <encrypted index> <plaintext index>
 #        cases.sh installed-site bare|setup <plaintext> <encrypted>
-#        cases.sh airgap <encrypted> <plaintext>
+#        cases.sh airgap <encrypted> <plaintext> <Kyverno image>...
 #        cases.sh flow <image>
 #
 # environment: RUNTIME containerd|crio, KYVERNO (its version), KUBECONFIG,
 #   NODE (node under test),
 #   REG (registry as nodes see it), KEYS (keys/), CHAIN (diff ID of the
-#   alpine base layer, containerd), VM_* (the CRI-O worker VM, for vm.sh)
+#   alpine base layer, containerd), VM_* (the CRI-O worker VM, for vm.sh),
+#   PROVIDER (the keyprovider on the host), SITE_KEY (the site's customer
+#   key in KEYS/many), AT_REST (plaintext|encrypted, Secrets in etcd),
+#   CP_VM (the CRI-O control plane VM's vm.sh settings)
 #
 # Checks read "condition && ok ... || bad ...": ok always succeeds.
 # shellcheck disable=SC2015
@@ -32,13 +39,18 @@ NODE="${NODE:?node under test}"
 REG="${REG:?registry}"
 KEYS="${KEYS:?keys directory}"
 CHAIN="${CHAIN:-}"
+PROVIDER="${PROVIDER:?keyprovider}"
+SITE_KEY="${SITE_KEY:?site customer key}"
+AT_REST="${AT_REST:?plaintext|encrypted}"
 NS=default
 TAINT=poc.example.com/node-setup
-SERVICE=10.96.100.10:50051
+SERVICE=10.96.100.10
 LOCAL=127.0.0.1:50052
 # Without the service ocicrypt reports the gRPC error; containerd may report
 # the empty-stream diff ID mismatch instead, as for a missing key.
 DOWN='connection refused|Unavailable|wrong diff id "sha256:e3b0c442'
+# A jwe recipient with no key on the node
+NOKEY='no private key|missing private key|wrong diff id "sha256:e3b0c442'
 fail=0
 
 k() { kubectl -n "${NS}" "$@"; }
@@ -58,23 +70,52 @@ node_sh() {
     fi
 }
 
+# nodes_sh <script>: run a shell script as root on every node of the cluster
+nodes_sh() {
+    local n rc=0
+    if [[ "${RT}" == containerd ]]; then
+        for n in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+            docker exec -i "${n}" bash -s <<<"$1" || rc=1
+        done
+    else
+        # shellcheck disable=SC2086 # CP_VM is a list of assignments
+        env ${CP_VM:?} "$(dirname "$0")/../crio/vm.sh" ssh 'sudo bash -s' <<<"$1" || rc=1
+        "$(dirname "$0")/../crio/vm.sh" ssh 'sudo bash -s' <<<"$1" || rc=1
+    fi
+    return "${rc}"
+}
+
+# keydir_empty <what>: the runtime's key directory on the node under test is
+# empty, and could be listed
+keydir_empty() {
+    local out
+    if ! out="$(node_sh "ls -A ${KEYDIR}")"; then
+        bad "${NODE}: cannot list ${KEYDIR}"
+    elif [[ -n "${out}" ]]; then
+        bad "${NODE}: key files in ${KEYDIR}: ${out//$'\n'/ }"
+    else
+        ok "${NODE}: $1"
+    fi
+}
+
 case "${RT}" in
     containerd) KEYDIR=/etc/containerd/ocicrypt/keys ;;
     crio) KEYDIR=/etc/crio/keys ;;
     *) echo "unknown runtime ${RT}" >&2; exit 1 ;;
 esac
 
-# provider_conf service|local: ocicrypt keyprovider configuration
+# provider_conf service|local: ocicrypt keyprovider configuration, a
+# provider per port of the key service
 provider_conf() {
-    local addr
+    local addrs
     case "$1" in
-        service) addr="${SERVICE}" ;;
-        local) addr="${LOCAL}" ;;
+        service) addrs="$(jq -cn --arg h "${SERVICE}" '{poc: "\($h):50051", rsa: "\($h):50053"}')" ;;
+        local) addrs="$(jq -cn --arg a "${LOCAL}" '{poc: $a}')" ;;
         *) echo "unknown key service $1" >&2; exit 1 ;;
     esac
-    jq -cn --arg a "${addr}" '{"key-providers": {"poc": {"grpc": $a, "grpc-tls": {
+    jq -cn --argjson a "${addrs}" '{"key-providers": ($a | map_values({grpc: ., "grpc-tls": {
         "root-ca-file": "/etc/poc-keyprovider/ca.crt", "cert-file": "/etc/poc-keyprovider/client.crt",
-        "key-file": "/etc/poc-keyprovider/client.key", "server-name": "keyprovider.example.com"}}}}'
+        "key-file": "/etc/poc-keyprovider/client.key", "server-name": "keyprovider.example.com"}}))}'
 }
 
 # node_case <service|local> <client|rogue> [key file...]: the node case
@@ -134,7 +175,7 @@ clear_node() {
 
 # start <name> <image>: create a test pod on the node under test; prints the
 # refusal and returns 1 when admission denies it. TOLERATE=1 tolerates the
-# setup taint, PULL sets the pull policy, INIT adds an init container of
+# setup taint, INIT adds an init container of
 # that image.
 start() {
     local over
@@ -143,7 +184,7 @@ start() {
         if $t == "1" then {tolerations: [{key: $k, operator: "Exists"}]} else {} end +
         if $i != "" then {initContainers: [{name: "init", image: $i, command: ["true"]}]} else {} end)}')"
     k delete pod "$1" --ignore-not-found --now --wait=true >/dev/null
-    { k run "$1" --image "$2" --restart=Never --image-pull-policy "${PULL:-IfNotPresent}" \
+    { k run "$1" --image "$2" --restart=Never --image-pull-policy IfNotPresent \
         --overrides "${over}" --command -- sleep 3600 >/dev/null; } 2>&1
 }
 
@@ -217,7 +258,7 @@ reset() {
 # node-setup <end> <image>: before and after the DaemonSet on a stock node;
 # end bare resets the node again afterwards
 node_setup() {
-    local end="$1" img="$2" pid nodec
+    local end="$1" img="$2" pid nodec log
     echo "${NODE} at stock, not set up: tainted, no encrypted workload, no decryption:"
     reset
     [[ "$(taint)" == NoSchedule ]] && ok "${NODE}: taint ${TAINT}:NoSchedule" || bad "${NODE}: no setup taint"
@@ -233,7 +274,9 @@ node_setup() {
     [[ -z "$(taint)" ]] && ok "${NODE}: taint lifted by the DaemonSet" || bad "${NODE}: still tainted"
     if [[ "${RT}" == containerd ]]; then
         pid="$(node_sh 'systemctl show -p MainPID --value containerd')"
-        if node_sh "journalctl --no-pager _PID=${pid}" | grep -q 'Falling back to local image pull'; then
+        if ! log="$(node_sh "journalctl --no-pager _PID=${pid:?}")"; then
+            bad "${NODE}: no containerd journal"
+        elif grep -q 'Falling back to local image pull' <<<"${log}"; then
             bad "${NODE}: implicit fallback to the local pull path"
         else
             ok "${NODE}: local pull path by the explicit version $(node_sh 'containerd config dump 2>/dev/null' |
@@ -247,7 +290,7 @@ node_setup() {
 }
 
 # unwraps <log> <since>: the service log lines of unwrap requests since a time
-unwraps() { ks logs "$1" --since-time="$2" | grep 'keyunwrap'; }
+unwraps() { ks logs "$1" --since-time="$2" | grep 'keyunwrap' | grep -v ' failed: '; }
 # local_pod: the node-local key service pod on the node under test
 local_pod() { ks get pod -l app=keyprovider-local --field-selector "spec.nodeName=${NODE}" -o name; }
 # local_service on|off: the node-local key service, which mounts the KMS
@@ -286,7 +329,7 @@ key_service() {
     clear_node
     since="$(date -u +%FT%TZ)"
     expect service-no-key-file "${img}" running
-    [[ -z "$(node_sh "ls -A ${KEYDIR}")" ]] && ok "${NODE}: ${KEYDIR} empty" || bad "${NODE}: key files in ${KEYDIR}"
+    keydir_empty "${KEYDIR} empty"
     [[ "$(kms_pods)" == 0 ]] && ok "${NODE}: no pod mounts the KMS key" || bad "${NODE}: a pod mounts the KMS key"
     log="$(unwraps deploy/keyprovider "${since}")"
     grep -q 'client=node@example.com keyunwrap kid=image-key dc=' <<<"${log}" && ! grep -q 'privkeys=' <<<"${log}" &&
@@ -348,22 +391,87 @@ key_service() {
     node_case service client
 }
 
-# etcd_secret: the stored value of the key service's KMS key Secret
+# deliver: the site's customer key, wrapped to the key service's delivery
+# key. The service makes the key pair when first asked
+# for its public key and keeps the private key on its node. Delivered again
+# only for another delivery key; the service restarts to mount the keys.
+deliver() {
+    local pub
+    ks rollout status deploy/keyprovider --timeout=300s >/dev/null || { bad "key service not ready"; exit 1; }
+    pub="$(ks exec deploy/keyprovider -c rsa -- /bin/poc-keyprovider delivery-key /delivery)" ||
+        { bad "no delivery key from the key service"; exit 1; }
+    [[ "$(ks get secret keyprovider-delivered -o jsonpath='{.data.delivery\.pub}' 2>/dev/null | base64 -d)" == "${pub}" ]] &&
+        return 0
+    ks create secret generic keyprovider-delivered --from-literal=delivery.pub="${pub}" \
+        --from-literal="${SITE_KEY}.key=$("${PROVIDER}" deliver <(echo "${pub}") "${KEYS}/many/${SITE_KEY}.key")" \
+        --dry-run=client -o yaml | ks apply -f - >/dev/null
+    ks rollout restart deploy/keyprovider >/dev/null
+    ks rollout status deploy/keyprovider --timeout=300s >/dev/null || { bad "key service not ready"; exit 1; }
+    ok "customer key ${SITE_KEY} delivered wrapped to the key service's delivery key"
+}
+
+# pem_body <file>: the first base64 line of a PEM private key
+pem_body() { sed -n 2p "$1"; }
+
+# key-set <set> <set without the site's key> <jwe>: the key service holds
+# the site's customer key, delivered wrapped
+key_set() {
+    local since log s
+    node_case service client
+    echo "FINDING: delivered wrapped, the customer key is in no Secret:"
+    s="$(ks get secret keyprovider-delivered -o json | jq -r '.data[] | @base64d')"
+    ! grep -q 'PRIVATE KEY' <<<"${s}" && ! grep -qF "$(pem_body "${KEYS}/many/${SITE_KEY}.key")" <<<"${s}" &&
+        ok "Secret keyprovider-delivered: no private key, only keys wrapped to the delivery key" ||
+        bad "Secret keyprovider-delivered holds a private key"
+    if [[ "${AT_REST}" == plaintext ]]; then
+        echo "FINDING: with Secrets unencrypted at rest, etcd holds the delivered customer key wrapped only:"
+        s="$(etcd_secret keyprovider-delivered | tr -d '\0')"
+        grep -q '"keys"' <<<"${s}" && ! grep -qF "$(pem_body "${KEYS}/many/${SITE_KEY}.key")" <<<"${s}" &&
+            ok "etcd /registry/secrets/poc-system/keyprovider-delivered: readable, the key wrapped, no private key" ||
+            bad "etcd: delivered Secret not readable, or holds the private key"
+    fi
+    echo "An image encrypted to the key set, provider recipients, decrypts through the key service:"
+    clear_node
+    since="$(date -u +%FT%TZ)"
+    expect keyset "$1" running
+    keydir_empty "no key file"
+    log="$(ks logs deploy/keyprovider -c rsa --since-time="${since}" | grep keyunwrap)"
+    grep -q "keyunwrap kid=${SITE_KEY} " <<<"${log}" && ok "key service unwrapped with ${SITE_KEY}: ${log%%$'\n'*}" ||
+        bad "key service log: ${log}"
+    echo "FINDING: an image encrypted to the set without the site's customer key does not decrypt:"
+    clear_node
+    expect keyset-others "$2" pullfail 'no key for any of the 98 key IDs'
+    echo "FINDING: ocicrypt calls a key service only for provider recipients: a jwe recipient of"
+    echo "         the key the service holds does not decrypt, and the service gets no call:"
+    clear_node
+    since="$(date -u +%FT%TZ)"
+    expect keyset-jwe "$3" pullfail "${NOKEY}"
+    if ! log="$(ks logs deploy/keyprovider --all-containers --since-time="${since}")"; then
+        bad "key service log not readable"
+    elif grep -q keyunwrap <<<"${log}"; then
+        bad "key service called: $(grep keyunwrap <<<"${log}")"
+    else
+        ok "key service: no unwrap call for the jwe image"
+    fi
+}
+
+# etcd_secret [name]: the stored value of a key service Secret, by default
+# the KMS key's
 etcd_secret() {
     local cp
     cp="$(kubectl get node -l node-role.kubernetes.io/control-plane -o jsonpath='{.items[0].metadata.name}')"
     kubectl -n kube-system exec "etcd-${cp}" -- etcdctl --endpoints=https://127.0.0.1:2379 \
         --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt \
-        --key=/etc/kubernetes/pki/etcd/server.key get /registry/secrets/poc-system/keyprovider-kms --print-value-only
+        --key=/etc/kubernetes/pki/etcd/server.key get "/registry/secrets/poc-system/${1:-keyprovider-kms}" --print-value-only
 }
 
-# secret-at-rest plaintext|encrypted: the KMS key in etcd at the default, or
-# encrypted by the API server's secretbox provider
+# secret-at-rest: the KMS key in etcd at the default, plaintext, or encrypted
+# by the API server's secretbox provider, as AT_REST says
 secret_at_rest() {
     local want have
     want="$(od -An -v -tx1 "${KEYS}/kms/image-key.key" | tr -d ' \n')"
     have="$(etcd_secret | od -An -v -tx1 | tr -d ' \n')"
-    if [[ "$1" == plaintext ]]; then
+    if [[ "${AT_REST}" == plaintext ]]; then
         echo "FINDING: the key service's KMS key Secret is stored in etcd unencrypted:"
         [[ -n "${want}" && "${have}" == *"${want}"* ]] &&
             ok "etcd /registry/secrets/poc-system/keyprovider-kms holds the 32 key bytes" ||
@@ -400,6 +508,19 @@ answering() {
     done
     bad "policy webhook not answering in ${NS}: ${out:0:400}"
     exit 1
+}
+
+# attestor: an ImageValidatingPolicy without an attestor is refused
+attestor() {
+    local out
+    echo "FINDING: an ImageValidatingPolicy needs an attestor even when no rule verifies a signature:"
+    if out="$("$(dirname "$0")/policy.sh" flow none | kubectl apply --dry-run=server -f - 2>&1)"; then
+        bad "policy without an attestor accepted"
+    elif grep -q 'spec.attestors: Required value' <<<"${out}"; then
+        ok "encryption policy without an attestor refused: spec.attestors: Required value"
+    else
+        bad "policy without an attestor: ${out:0:400}"
+    fi
 }
 
 encrypted_only() {
@@ -538,11 +659,22 @@ installed_site() {
     fi
 }
 
-# airgap <encrypted> <plaintext>: with egress cut on every node, Kyverno
-# restarted, admission, the key service and decryption still work
+# egress on|off: every node of the cluster cut off from the internet, or
+# restored
+egress() { nodes_sh "set -- $1; $(cat "$(dirname "$0")/airgap.sh")"; }
+
+# airgap <encrypted> <plaintext> <Kyverno image>...: with egress cut on every
+# node and Kyverno restarted, admission, the key service and decryption still
+# work. Kyverno's own images, which a site serves from its registry, are
+# pulled onto every node first, as Kyverno restarted may land on any. Egress
+# is restored on exit, whatever the result, and the run fails if it is not.
 airgap() {
-    local since log
+    local since log i pull=""
     NS=flow
+    for i in "${@:3}"; do pull+="crictl pull ${i} >/dev/null || exit 1; "; done
+    trap 'egress off || { echo "[FAIL] egress not restored"; exit 1; }' EXIT
+    nodes_sh "${pull}" || { bad "Kyverno images not pulled onto every node"; exit 1; }
+    egress on || { bad "egress not cut"; exit 1; }
     node_sh 'curl -sS -m 5 -o /dev/null https://registry-1.docker.io' 2>/dev/null &&
         { bad "${NODE} still reaches the internet"; exit 1; }
     ok "${NODE}: no route to the internet"
@@ -567,7 +699,7 @@ flow() {
     clear_node
     since="$(date -u +%FT%TZ)"
     expect flow-release "$1" running
-    [[ -z "$(node_sh "ls -A ${KEYDIR}")" ]] && ok "${NODE}: no key file" || bad "${NODE}: key files in ${KEYDIR}"
+    keydir_empty "no key file"
     log="$(unwraps deploy/keyprovider "${since}")"
     [[ -n "${log}" ]] && ok "layer keys unwrapped by the key service: ${log%%$'\n'*}" || bad "no unwrap by the key service"
 }
@@ -578,8 +710,11 @@ case "${cmd}" in
     case) node_case "$@" ;;
     policy) policy "$@" ;;
     node-setup) node_setup "$@" ;;
+    deliver) deliver ;;
     key-service) key_service "$@" ;;
-    secret-at-rest) secret_at_rest "$@" ;;
+    key-set) key_set "$@" ;;
+    secret-at-rest) secret_at_rest ;;
+    attestor) attestor ;;
     encrypted-only) encrypted_only "$@" ;;
     multi-arch) multi_arch "$@" ;;
     installed-site) installed_site "$@" ;;

@@ -13,9 +13,7 @@
 #             directory holds only a pkcs11: URI. Runs the derived node image
 #             built from hsm/. A replacement customer key arrives wrapped
 #   provider  holds no key file: a keyprovider command unwraps the layer key
-#             with a KMS key, or with an X-Wing post-quantum private key in
-#             the provider's own directory, configured at the containerd
-#             default path
+#             with a KMS key, configured at the containerd default path
 #   tpm       holds no key file: the key is in a software TPM, delivered
 #             wrapped to its storage key, used through tpm2-pkcs11. Runs the
 #             derived node image built from tpm/
@@ -60,14 +58,15 @@ TPM_NODE = $(shell $(KUBECTL) get node -l poc-key=tpm -o jsonpath='{.items[0].me
 
 .PHONY: all check-tools setup images ctd-decoder hsm-image tpm-image node-files cluster \
 	transfer-node local-node hsm-node tpm-node test decrypt-tests cached-image \
-	plaintext-at-rest hsm-tests key-change-tests provider-tests pq-tests tpm-tests clean
+	plaintext-at-rest hsm-tests key-change-tests provider-tests tpm-tests clean
 
 all:
 	@echo "targets: test setup decrypt-tests cached-image plaintext-at-rest hsm-tests"
-	@echo "         key-change-tests provider-tests pq-tests tpm-tests clean"
+	@echo "         key-change-tests provider-tests tpm-tests clean"
 
 check-tools: check-base
 	$(call require,go,https://go.dev/doc/install)
+	$(call min-version,go,$(shell go env GOVERSION 2>/dev/null | sed 's/^go//'),$(GO_MIN))
 	$(call require,git,sudo apt install git)
 	$(call require,gcc,sudo apt install gcc)
 	$(call require,kind,go install sigs.k8s.io/kind@v0.33.0)
@@ -80,7 +79,7 @@ check-tools: check-base
 
 images:
 	$(MAKE) -C ../encrypt encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual encrypt-next \
-		provider-image pq-image layers-image many-image
+		provider-image layers-image many-image
 
 $(CTD_DECODER):
 	@mkdir -p $(BUILD)
@@ -114,19 +113,16 @@ endef
 
 # Per-node key directories and the registry host config, plain HTTP. The pkcs7 recipient
 # needs the certificate next to the private key. The provider node gets an
-# empty key directory, its own copy of the KMS key, the X-Wing private key in
-# a provider directory, and the keyprovider configuration with node paths.
-# The X-Wing key cannot go into the standard key directory: ocicrypt rejects
-# the unknown key type there.
-NODE_DIRS := $(addprefix $(NODES)/,right wrong none hsm tpm provider provider-kms provider-pq)
+# empty key directory, its own copy of the KMS key, and the keyprovider
+# configuration with node paths.
+NODE_DIRS := $(addprefix $(NODES)/,right wrong none hsm tpm provider provider-kms)
 node-files: keys provider $(NODE_DIRS) $(NODES)/hsm/enc.yaml $(NODES)/tpm/next.yaml
 	@install -m 600 $(KEYS)/enc.key $(NODES)/right/enc.key
 	@install -m 644 $(KEYS)/enc.crt $(NODES)/right/enc.crt
 	@install -m 600 $(KEYS)/wrong.key $(NODES)/wrong/wrong.key
 	@install -m 600 $(KMS)/$(KMS_KEY).key $(NODES)/provider-kms/$(KMS_KEY).key
-	@install -m 600 $(PQ)/$(PQ_KEY).key $(NODES)/provider-pq/$(PQ_KEY).key
 	@jq -n --arg p /usr/local/bin/poc-keyprovider --arg l /var/log/poc-keyprovider.log \
-		'def kp(m; d): {"cmd": {"path": $$p, "args": [m, d, $$l]}}; {"key-providers": {"poc": kp("kms"; "/etc/poc-kms"), "pq": kp("pq"; "/etc/poc-pq")}}' \
+		'{"key-providers": {"poc": {"cmd": {"path": $$p, "args": ["kms", "/etc/poc-kms", $$l]}}}}' \
 		> $(NODES)/provider.json
 	@mkdir -p $(BUILD)/certs.d/$(CLUSTER_REGISTRY)
 	@printf '%s\n' '[host."http://$(CLUSTER_REGISTRY)"]' '  capabilities = ["pull", "resolve"]' \
@@ -173,7 +169,6 @@ $(call kind-worker,hsm,hsm,$(HSM_IMAGE))
 $(call kind-worker,provider,provider,$(NODE_IMAGE))
   - {hostPath: $(PROVIDER), containerPath: /usr/local/bin/poc-keyprovider, readOnly: true}
   - {hostPath: $(NODES)/provider-kms, containerPath: /etc/poc-kms, readOnly: true}
-  - {hostPath: $(NODES)/provider-pq, containerPath: /etc/poc-pq, readOnly: true}
   - {hostPath: $(NODES)/provider.json, containerPath: /etc/containerd/ocicrypt/ocicrypt_keyprovider.conf, readOnly: true}
 $(call kind-worker,tpm,tpm,$(TPM_IMAGE))
 endef
@@ -210,7 +205,7 @@ tpm-node: cluster
 
 setup: images cluster transfer-node local-node hsm-node tpm-node
 
-test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests key-change-tests provider-tests pq-tests \
+test: setup decrypt-tests cached-image plaintext-at-rest hsm-tests key-change-tests provider-tests \
 	tpm-tests
 	@echo "[OK] containerd: all tests passed"
 
@@ -224,6 +219,7 @@ decrypt-tests: setup
 	@echo "FINDING: without a usable key the pull error is either the decoder error"
 	@echo "         or a diff ID mismatch on an empty stream (sha256:e3b0c442...):"
 	@$(EXPECT) jwe-on-wrong $(call IMG,enc-jwe) wrong pullfail $(NOKEY_ERR)
+	@$(call clear,none)
 	@$(EXPECT) jwe-on-none $(call IMG,enc-jwe) none pullfail $(NOKEY_ERR)
 	@echo "FINDING: the Transfer Service pull path does not decrypt, though the node has"
 	@echo "         the key; the error varies as without a key, or is UnmarshalAny:"
@@ -273,10 +269,8 @@ hsm-tests: setup
 	@$(EXPECT) jwe-on-hsm $(call IMG,enc-jwe) hsm pullfail $(NOKEY_ERR)
 	@echo "Without the token the pull fails:"
 	@$(call clear,hsm)
-	@docker exec $(HSM_NODE) softhsm2-util --delete-token --token poc >/dev/null
-	@$(EXPECT) pkcs11-token-removed $(call IMG,enc-pkcs11) hsm pullfail 'Could not find a pkcs11 key|$(EMPTY_DIFF)' || \
-		{ $(NODE) hsm-token; exit 1; }
-	@$(NODE) hsm-token
+	@$(NODE) without-token \
+		$(EXPECT) pkcs11-token-removed $(call IMG,enc-pkcs11) hsm pullfail 'Could not find a pkcs11 key|$(EMPTY_DIFF)'
 	@echo "FINDING: without the OCICRYPT_CONFIG file a PKCS#11 key file breaks all"
 	@echo "         decryption on the node, key files included; the documented"
 	@echo "         /etc/ocicrypt-pkcs11.conf is not read:"
@@ -303,21 +297,15 @@ provider-tests: setup
 	@echo "FINDING: ocicrypt hands the provider every private key file on the node:"
 	@$(call clear,provider)
 	@$(NODE) provider-keys $(call IMG,enc-provider)
-
-# Post-quantum: the provider node unwraps with its X-Wing private key.
-pq-tests: setup
+	@echo "FINDING: a file ocicrypt does not take for a private key, certificate or key"
+	@echo "         ring, here a public key, in the key directory breaks all decryption"
+	@echo "         on the node, jwe key files included:"
 	@$(call clear,provider)
-	@$(EXPECT) pq-on-provider $(call IMG,enc-pq) provider running
-	@$(call clear,right)
-	@$(EXPECT) pq-on-right $(call IMG,enc-pq) right pullfail $(NOKEY_ERR)
+	@$(NODE) with $(NODES)/provider $(KEYS)/enc.key -- \
+		$(EXPECT) jwe-with-key-file $(call IMG,enc-jwe) provider running
 	@$(call clear,provider)
-	@$(NODE) without $(NODES)/provider-pq/$(PQ_KEY).key \
-		$(EXPECT) pq-key-removed $(call IMG,enc-pq) provider pullfail '$(PQ_KEY).key: no such file|$(EMPTY_DIFF)'
-	@echo "FINDING: an X-Wing private key in the standard key directory breaks all"
-	@echo "         decryption on the node, jwe key files included:"
-	@$(call clear,provider)
-	@$(NODE) with $(NODES)/provider $(KEYS)/enc.key $(PQ)/$(PQ_KEY).key -- \
-		$(EXPECT) jwe-with-pq-key-file $(call IMG,enc-jwe) provider pullfail 'Unknown decryption key type|$(EMPTY_DIFF)'
+	@$(NODE) with $(NODES)/provider $(KEYS)/enc.key $(KEYS)/enc.pub -- \
+		$(EXPECT) jwe-with-public-key-file $(call IMG,enc-jwe) provider pullfail 'Unknown decryption key type|$(EMPTY_DIFF)'
 
 # The tpm node decrypts through the TPM only; it has no key file.
 tpm-tests: setup

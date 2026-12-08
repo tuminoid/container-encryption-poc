@@ -19,8 +19,7 @@ include ../common.mk
 VM_DIR := $(BUILD)/crio
 CP_MAC := 52:54:00:00:01:01
 WORKER_MAC := 52:54:00:00:01:02
-VM := VM_DIR=$(VM_DIR) VM_NAME=crio-poc VM_PORT=2210 VM_IMAGE=noble.img VM_MEM=8192 \
-	VM_FWD=tcp:127.0.0.1:2213-:6443 VM_LINK="2220 2221 $(CP_MAC)" ./vm.sh
+VM := $(CRIO_CP_VM) VM_FWD=tcp:127.0.0.1:2213-:6443 VM_LINK="2220 2221 $(CP_MAC)" ./vm.sh
 WORKER := $(CRIO_WORKER_VM) VM_LINK="2221 2220 $(WORKER_MAC)" ./vm.sh
 WORKER_DIR := $(BUILD)/crio-worker
 WORKER_NAME := crio-worker-poc
@@ -115,11 +114,10 @@ endef
 # $(call vm-keys,vm command): key material for cases.sh in /tmp/poc-keys.
 define vm-keys
 	@$(1) ssh 'mkdir -p /tmp/poc-keys'
-	@for f in enc.key enc.crt wrong.key; do $(1) scp $(KEYS)/$$f /tmp/poc-keys/$$f; done
+	@for f in enc.key enc.pub enc.crt wrong.key; do $(1) scp $(KEYS)/$$f /tmp/poc-keys/$$f; done
 	@$(1) scp files/enc.yaml /tmp/poc-keys/enc.yaml
 	@$(1) scp files/tpm.yaml /tmp/poc-keys/tpm.yaml
 	@$(1) scp $(KMS)/$(KMS_KEY).key /tmp/poc-keys/kms.key
-	@$(1) scp $(PQ)/$(PQ_KEY).key /tmp/poc-keys/pq.key
 endef
 
 vm: check-tools $(VM_DIR)/noble.img
@@ -147,7 +145,7 @@ provision: files $(CRIO_TAR) $(PROVIDER)
 	@echo "OK: CRI-O $(CRIO_VERSION) running in the VM"
 
 images:
-	$(MAKE) -C ../encrypt encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual provider-image pq-image \
+	$(MAKE) -C ../encrypt encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 encrypt-dual provider-image \
 		many-image
 
 # The kubeadm cluster on the VM's CRI-O, its API server forwarded to the

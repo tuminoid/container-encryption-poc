@@ -12,28 +12,26 @@ RELEASE_REPO := $(REGISTRY)/release/$(REPO)
 SITE_RELEASE := $(REGISTRY)/site/release
 CHART_REF := docker://$(REGISTRY)/charts/poc-chart
 CHART_LAYER := application/vnd.cncf.helm.chart.content.v1.tar+gzip
-PQ_BUILD := $(BUILD)/pq-build
-PQ_WRONG := $(BUILD)/pq-wrong
-PQ_CONF := $(BUILD)/pq
-export REGISTRY REPO REGISTRY_NAME KEYS BUILD ASSERT PROVIDER PQ_CONF PQ_WRONG PQ_KEY \
+export REGISTRY REPO REGISTRY_NAME KEYS BUILD ASSERT \
 	BUILD_REPO RELEASE_REPO SITE_RELEASE CHART_REF CHART_LAYER SRC_IMAGE SRC_IMAGE_ARM64 KMS_KEY
 
 .PHONY: all check-tools setup test encrypt-jwe encrypt-pkcs7 encrypt-pkcs11 \
-	recipient-cert encrypt-dual encrypt-next encrypt-provider encrypt-pq multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
+	recipient-cert encrypt-dual encrypt-next encrypt-provider multi-recipient decrypt decrypt-expect-fail transport transport-docker-archive \
 	app-plain encrypt-layers layers-plain many-keys many-recipients \
 	chart-artifact chart-image artifacts jwe-recipient scan rewrap layout promote \
 	multi-plain multi-arch config-link \
-	provider-image pq-image layers-image many-image release-image multi-image
+	provider-image layers-image many-image release-image multi-image keyset-image
 
 all:
 	@echo "targets: test setup encrypt-jwe encrypt-pkcs7 recipient-cert encrypt-pkcs11 encrypt-dual"
-	@echo "         encrypt-next encrypt-provider encrypt-pq multi-recipient decrypt"
+	@echo "         encrypt-next encrypt-provider multi-recipient decrypt"
 	@echo "         decrypt-expect-fail transport transport-docker-archive"
 	@echo "         app-plain encrypt-layers layers-plain many-keys many-recipients"
 	@echo "         chart-artifact chart-image artifacts jwe-recipient scan rewrap layout promote"
 	@echo "         multi-plain multi-arch config-link"
 	@echo "images only, for the other directories, no checks:"
-	@echo "         provider-image pq-image layers-image many-image release-image multi-image"
+	@echo "         provider-image layers-image many-image release-image multi-image"
+	@echo "         keyset-image"
 
 # pkcs11 recipients are compiled out of skopeo builds without cgo.
 check-tools: check-base
@@ -57,7 +55,7 @@ define docker-image
 		echo "OK: $(1) at $(REGISTRY)/$(REPO):$(1)"; }
 endef
 
-test: setup encrypt-jwe encrypt-pkcs7 recipient-cert encrypt-pkcs11 encrypt-dual encrypt-next encrypt-provider encrypt-pq \
+test: setup encrypt-jwe encrypt-pkcs7 recipient-cert encrypt-pkcs11 encrypt-dual encrypt-next encrypt-provider \
 	multi-recipient jwe-recipient decrypt \
 	decrypt-expect-fail transport transport-docker-archive encrypt-layers \
 	many-recipients artifacts scan rewrap layout promote multi-arch config-link
@@ -111,30 +109,6 @@ provider-image: setup provider $(KEYPROVIDER_CONF)
 encrypt-provider: provider-image
 	@$(CASES) provider
 
-# Post-quantum wrap through the pq keyprovider. The build side holds only the
-# public key: PQ_BUILD has a copy of the .pub file and nothing else. The node
-# side holds the private key; PQ_WRONG holds another key pair with the same ID.
-pq-image encrypt-pq: export OCICRYPT_KEYPROVIDER_CONFIG := $(PQ_CONF)/build.json
-
-$(PQ_CONF)/build.json: Makefile
-	$(call kp-conf,$@,pq,pq,$(PQ_BUILD))
-$(PQ_CONF)/node.json: Makefile
-	$(call kp-conf,$@,pq,pq,$(PQ))
-$(PQ_CONF)/wrong.json: Makefile
-	$(call kp-conf,$@,pq,pq,$(PQ_WRONG))
-
-pq-image: setup provider $(PQ_CONF)/build.json
-	@mkdir -p $(PQ_BUILD)
-	@install -m 644 $(PQ)/$(PQ_KEY).pub $(PQ_BUILD)/$(PQ_KEY).pub
-	$(call encrypt,enc-pq,provider.pq,--encryption-key provider:pq:$(PQ_KEY))
-
-encrypt-pq: pq-image $(PQ_CONF)/node.json $(PQ_CONF)/wrong.json
-	@$(CASES) pq
-	@echo "FINDING: a jwe recipient next to pq voids the post-quantum protection:"
-	@echo "         the RSA key alone, without any provider, decrypts the image:"
-	$(call encrypt,enc-pq-jwe,jwe provider.pq,--encryption-key jwe:$(KEYS)/enc.pub --encryption-key provider:pq:$(PQ_KEY))
-	@$(CASES) pq-jwe
-
 multi-recipient: setup
 	$(call encrypt,enc-multi,jwe,--encryption-key jwe:$(KEYS)/enc.pub --encryption-key jwe:$(KEYS)/alt.pub)
 	@$(CASES) multi-recipient
@@ -145,8 +119,8 @@ jwe-recipient: multi-recipient
 scan: encrypt-jwe layers-image
 	@$(CASES) scan
 
-# Decrypted layers must be identical to the plaintext ones: the uncompressed
-# layer digests, the diff IDs, of the image configs are compared.
+# Decrypted layers must be identical to the plaintext ones: the layer blob
+# digests are compared, as the config is the same encrypted or not.
 decrypt: encrypt-jwe encrypt-pkcs7
 	@$(CASES) decrypt
 
@@ -245,11 +219,42 @@ many-keys: keys
 		openssl pkey -in $(MANY)/r$$i.key -pubout -out $(MANY)/r$$i.pub; \
 	done
 
+# The 99 keys of MANY are also the key set of the rsa keyprovider, which
+# wraps to their public keys; the site's customer key is SITE_KEY.
+RSA_CONF := $(BUILD)/rsa.json
+MANY_IDS = $(sort $(basename $(notdir $(wildcard $(MANY)/*.pub))))
+# $(call recipients,scheme,key IDs): an --encryption-key per key of MANY
+recipients = $(foreach i,$(2),--encryption-key $(if $(filter provider,$(1)),provider:rsa:$(i),$(1):$(MANY)/$(i).pub))
+export SITE_KEY
+
+$(RSA_CONF): Makefile
+	$(call kp-conf,$@,rsa,rsa,$(MANY))
+
+many-image many-recipients keyset-image: export OCICRYPT_KEYPROVIDER_CONFIG := $(RSA_CONF)
+many-image many-recipients: export OCICRYPT_CONFIG := internal
+many-image many-recipients: export OCICRYPT_OAEP_HASHALG := sha1
+
 # enc-many-1: one recipient. enc-many-100: the 99 others and enc.pub last.
+# For the size of a recipient by type: one key and all 99 as pkcs11 and as
+# provider recipients, and one key as jwe and pkcs11, and as all three.
 MANY_KEYS = $(foreach k,$(sort $(wildcard $(MANY)/*.pub)),--encryption-key jwe:$(k)) --encryption-key jwe:$(KEYS)/enc.pub
-many-image: layers-plain many-keys
+many-image: layers-plain many-keys provider $(RSA_CONF)
 	$(call encrypt,enc-many-1,jwe,--encryption-key jwe:$(KEYS)/enc.pub,layers-plain)
 	$(call encrypt,enc-many-100,jwe,$(MANY_KEYS),layers-plain)
+	$(call encrypt,enc-many-1-pkcs11,pkcs11,$(call recipients,pkcs11,$(SITE_KEY)),layers-plain)
+	$(call encrypt,enc-many-99-pkcs11,pkcs11,$(call recipients,pkcs11,$(MANY_IDS)),layers-plain)
+	$(call encrypt,enc-many-1-rsa,provider.rsa,$(call recipients,provider,$(SITE_KEY)),layers-plain)
+	$(call encrypt,enc-many-99-rsa,provider.rsa,$(call recipients,provider,$(MANY_IDS)),layers-plain)
+	$(call encrypt,enc-many-1-dual,jwe pkcs11,$(call recipients,jwe,$(SITE_KEY)) $(call recipients,pkcs11,$(SITE_KEY)),layers-plain)
+	$(call encrypt,enc-many-1-all,jwe pkcs11 provider.rsa,$(call recipients,jwe,$(SITE_KEY)) \
+		$(call recipients,pkcs11,$(SITE_KEY)) $(call recipients,provider,$(SITE_KEY)),layers-plain)
+
+# For the site's key service: the key set as provider recipients, the set
+# without the site's customer key, and the site's key as a jwe recipient.
+keyset-image: setup many-keys provider $(RSA_CONF)
+	$(call encrypt,enc-keyset,provider.rsa,$(call recipients,provider,$(MANY_IDS)))
+	$(call encrypt,enc-keyset-others,provider.rsa,$(call recipients,provider,$(filter-out $(SITE_KEY),$(MANY_IDS))))
+	$(call encrypt,enc-keyset-jwe,jwe,$(call recipients,jwe,$(SITE_KEY)))
 
 many-recipients: many-image
 	@$(CASES) many-recipients
